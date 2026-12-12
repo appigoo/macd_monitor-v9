@@ -2296,6 +2296,12 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
     return "\n".join(L)
 
 
+def higher_tfs(valid, confirm_tfs, trigger_tf):
+    """大方向只看比觸發時框大的週期（最多取最大兩個）；沒有更大的就退回觸發時框本身。"""
+    base = CASCADE_CHAIN.index(trigger_tf)
+    ups = [t for t in CASCADE_CHAIN[base+1:] if t in confirm_tfs and t in valid]
+    return [valid[t] for t in (ups[-2:] or [trigger_tf]) if t in valid]
+
 def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state=None):
     """
     v2.16 綜合判斷：把「大方向 / 觸發時框 / 買點掃描」放在一起給單一結論，
@@ -2308,7 +2314,7 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
     if not trig or not conf:
         return []
     h  = lambda r: r.get("hist_c", r["hist"])
-    big   = conf[-2:]                                   # 傳導鏈由小到大 → 最後兩個為最大時框
+    big   = higher_tfs(valid, confirm_tfs, trigger_tf)
     names = "/".join(r["tf"] for r in big)
     sg    = sum(1 if h(r) > 0 else -1 for r in big)
     big_dir   = "bull" if sg == len(big) else ("bear" if sg == -len(big) else "mixed")
@@ -2381,7 +2387,8 @@ def build_trade_plan(direction, level, pts, trig, style):
     a  = trig.get("atr", 0)
     if not px or not a or a <= 0:
         return []
-    L = [f"\n【日內交易建議｜{style}（觸發時框 ATR）】"]
+    kind = "波段" if trig.get("tf") in ("1d", "1w") else "日內"
+    L = [f"\n【{kind}交易建議｜{style}（觸發時框 {trig.get('tf', '')} ATR）】"]
 
     if style == "激進":
         if direction == "bear":
@@ -2448,7 +2455,8 @@ def swing_ref_lines(direction, px, atr, cascade, confirm_tfs, setup=None, main_t
     L = [f"\n【波段參考位（主時框 {main_tf or ''} ATR）｜{side}】 收盤 {px:.2f}"]
 
     valid = {r["tf"]: r for r in cascade if r.get("valid")}
-    big = [valid[t] for t in confirm_tfs if t in valid][-2:]
+    trig_tf = next((t for t in CASCADE_CHAIN if t in valid and t not in confirm_tfs), None)
+    big = higher_tfs(valid, confirm_tfs, trig_tf) if trig_tf else []
     against = [r["tf"] for r in big if sign * r.get("hist_c", r["hist"]) < 0]
     if against:
         L.append(f"  ⚠️ 逆大時框：{'/'.join(against)} Hist 與{side}方向相反")
