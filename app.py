@@ -2355,6 +2355,8 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
     L.append(f"  動作    {act}")
     if big_dir == "bear" and ((setup or {}).get("plan") or {}).get("kind", "").startswith("回調買入"):
         L.append("  ⚠️ 下方斐波那契買入計畫與大方向相反；以本段「不抄底」為先")
+    if big_dir == "mixed" and alert_dir:
+        L.append(f"  ⚠️ 下方日內建議只依 {trigger_tf} 短線訊號，不改變本段「不追單」的判斷")
     missing = [t for t in confirm_tfs if t not in valid]
     if missing:
         L.append(f"  ⚠️ {'/'.join(missing)} 資料不足，未納入大方向與共振分母")
@@ -2436,14 +2438,14 @@ def build_trade_plan(direction, level, pts, trig, style):
     return L
 
 
-def swing_ref_lines(direction, px, atr, cascade, confirm_tfs, setup=None):
+def swing_ref_lines(direction, px, atr, cascade, confirm_tfs, setup=None, main_tf=None):
     """波段參考位：有方向警報才列，並標出距離、盈虧比、沿途價位與大時框衝突。"""
     if direction not in ("bull", "bear"):
         return ["\n【波段參考位】目前無方向警報，不列多空參考位"]
     sign = 1 if direction == "bull" else -1
     side = "多單" if sign > 0 else "空單"
     stop, t1, t2 = px - sign*1.5*atr, px + sign*2.0*atr, px + sign*3.5*atr
-    L = [f"\n【波段參考位（主時框 ATR）｜{side}】 收盤 {px:.2f}"]
+    L = [f"\n【波段參考位（主時框 {main_tf or ''} ATR）｜{side}】 收盤 {px:.2f}"]
 
     valid = {r["tf"]: r for r in cascade if r.get("valid")}
     big = [valid[t] for t in confirm_tfs if t in valid][-2:]
@@ -2461,10 +2463,11 @@ def swing_ref_lines(direction, px, atr, cascade, confirm_tfs, setup=None):
     if between:
         between.sort(key=lambda c: sign*c["price"])
         L.append(f"  目標1 前的日線{'壓力' if sign > 0 else '支撐'}："
-                 + "、".join(f"{c['price']:.2f}(×{c['touches']})" for c in between))
+                 + "、".join(f"{c['price']:.2f}(×{c['touches']})" for c in between[:3])
+                 + (f" 等共 {len(between)} 層" if len(between) > 3 else ""))
     return L
 
-def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_price, atr_1d, plan_style="穩健", setup=None, live=None):
+def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_price, atr_1d, plan_style="穩健", setup=None, live=None, main_tf=None):
     atype     = resonance.get("atype","")
     trig      = resonance.get("trigger") or {}
     direction = resonance.get("direction")
@@ -2580,7 +2583,7 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
 
     if atr_1d > 0:
         lines += swing_ref_lines(direction if resonance["alert"] else None,
-                                 close_price, atr_1d, cascade, confirm_tfs, setup)
+                                 close_price, atr_1d, cascade, confirm_tfs, setup, main_tf)
 
     # ── v2.14 斐波那契買點掃描 ────────────────────────────
     lines += setup_tg_lines(setup)
@@ -3531,7 +3534,7 @@ for symbol in symbols:
     if chain_tfs:
         tg_msg = build_tg_msg(symbol, cascade, resonance,
                                confirm_tfs, trigger_tf, close_val, atr_main,
-                               plan_style=plan_style, setup=setup_results.get(symbol), live=live)
+                               plan_style=plan_style, setup=setup_results.get(symbol), live=live, main_tf=main_tf)
         tg_msgs_all.append(tg_msg)
 
         # ── v2.4：蒐集排序比較數據（供排行榜與深度分析 Prompt 使用）──
