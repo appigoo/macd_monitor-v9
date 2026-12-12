@@ -1057,6 +1057,10 @@ def setup_tg_lines(s):
     wk = s.get("weekly")
     if wk:
         L.append(f"  週線 {setup_weekly_brief(wk)}")
+    if s.get("broken"):           # 失效波段：只交代原因，不列回調區、4H 確認與計畫
+        L.append(f"  原波段 A {s['A']['price']:.2f} → B {s['B']['price']:.2f}")
+        L.append("  " + s["notes"][-1])
+        return L
     if s.get("A"):
         zl, zh = s["zone"]
         L.append(f"  波段 A {s['A']['price']:.2f} → B {s['B']['price']:.2f}（{s['leg_atr']:.0f}×ATR）")
