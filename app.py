@@ -2386,6 +2386,22 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
         L.append(f"  ⚠️ 目前{state}：開盤後待 {trigger_tf} 第一根收盤再確認，隔夜跳空可能改變以上判斷")
     return L
 
+def _vwap_lines(direction, px, stop, vwap):
+    """激進紅色警報的加倉／持倉處置：先看 VWAP 在價格哪一邊、有沒有超過止損。"""
+    bear = direction == "bear"
+    sign = -1 if bear else 1                        # 順勢方向
+    add, hold = ("反抽", "持多倉") if bear else ("回踩", "持空倉")
+    cross, out_ = ("跌破", "離場") if bear else ("站回", "回補")
+    if not vwap:
+        return ["  倉位      首倉全額", f"  {hold}    立即減半"]
+    crossed = sign * (px - vwap) > 0                # 價格已越過 VWAP（順勢側）
+    addable = crossed and sign * (vwap - stop) > 0  # VWAP 介於現價與止損之間才能加倉
+    size = (f"  倉位      首倉全額；評分 ≥7 可於{add} VWAP {vwap:.2f} 加倉一次" if addable
+            else "  倉位      首倉全額；不設 VWAP 加倉（VWAP 不在現價與止損之間）")
+    exit_ = (f"  {hold}    價格已{cross} VWAP {vwap:.2f}，全部{out_}" if crossed
+             else f"  {hold}    立即減半；{cross} VWAP {vwap:.2f} 全部{out_}")
+    return [size, exit_]
+
 def build_trade_plan(direction, level, pts, trig, style):
     """
     依警報方向/等級/風格產生交易建議。
@@ -2410,8 +2426,7 @@ def build_trade_plan(direction, level, pts, trig, style):
                     f"  止損      {px + 1.0*a:.2f}（+1.0×ATR 觸發時框）",
                     f"  目標1     {px - 1.5*a:.2f}（-1.5×ATR，到手止損移保本）",
                     f"  目標2     {px - 3.0*a:.2f}（-3.0×ATR，追蹤出場）",
-                    "  倉位      首倉全額；評分 ≥7 可於反抽 VWAP 加倉一次",
-                    "  持多倉    立即減半；跌破 VWAP 全部離場",
+                    *_vwap_lines(direction, px, px + 1.0*a, trig.get("vwap")),
                 ]
             else:
                 L += [
@@ -2426,8 +2441,7 @@ def build_trade_plan(direction, level, pts, trig, style):
                     f"  止損      {px - 1.0*a:.2f}（-1.0×ATR 觸發時框）",
                     f"  目標1     {px + 1.5*a:.2f}（+1.5×ATR，到手止損移保本）",
                     f"  目標2     {px + 3.0*a:.2f}（+3.0×ATR，追蹤出場）",
-                    "  倉位      首倉全額；評分 ≥7 可於回踩 VWAP 加倉一次",
-                    "  持空倉    立即減半；站回 VWAP 全部回補",
+                    *_vwap_lines(direction, px, px - 1.0*a, trig.get("vwap")),
                 ]
             else:
                 L += [
