@@ -234,7 +234,8 @@ def is_bar_forming(bar_ts, interval):
         return bts.date() == ny.date() and ny.time() < dtime(16, 0)
     if interval == "1wk":
         bw = bts.isocalendar()[:2]; nw = ny.isocalendar()[:2]
-        return bw == nw and not (ny.weekday() == 4 and ny.time() >= dtime(16, 0))
+        # 本週只有週一～週四、或週五 16:00 前才算未收盤；週末時本週已收完
+        return bw == nw and (ny.weekday() < 4 or (ny.weekday() == 4 and ny.time() < dtime(16, 0)))
     if interval == "1mo":
         return (bts.year, bts.month) == (ny.year, ny.month)
     return False
@@ -2349,6 +2350,13 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
         act = "不追多；反彈至壓力位附近減倉，等大時框轉強再談做多"
     L.append(f"  結論    {concl}")
     L.append(f"  動作    {act}")
+    missing = [t for t in confirm_tfs if t not in valid]
+    if missing:
+        L.append(f"  ⚠️ {'/'.join(missing)} 資料不足，未納入大方向與共振分母")
+    plan = (setup or {}).get("plan") or {}
+    if alert_dir == "bull" and plan.get("kind", "").startswith("等待回調"):
+        L.append(f"  ⚠️ 追多只依 {trigger_tf} 短線訊號；日線斐波那契仍在等回調（預估進場 {plan['entry']:.2f}），"
+                 "兩套計畫的進場與止損不可混用")
     if state and state != "盤中":
         L.append(f"  ⚠️ 目前{state}：開盤後待 {trigger_tf} 第一根收盤再確認，隔夜跳空可能改變以上判斷")
     return L
