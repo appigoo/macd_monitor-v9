@@ -2357,6 +2357,18 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
     else:   # 大空、短多
         concl = f"屬下降趨勢內的反彈（{names} 動能仍向下）"
         act = "不追多；反彈至壓力位附近減倉，等大時框轉強再談做多"
+    # 只有週線結構仍「上升」且波段未失效，才可以說是回調
+    if big_dir == "bull" and short_dir == "bear":
+        why = []
+        wk = (setup or {}).get("weekly")
+        if wk and wk["label"] != "上升":
+            why.append(f"週線結構為{wk['label']}")
+        if (setup or {}).get("broken"):
+            why.append("日線波段已失效")
+        if why:
+            concl = f"{names} Hist 仍為正，但{'、'.join(why)}，不能認定只是回調"
+            low = setup.get("pb_low")
+            act = "不抄底、不加碼；持多倉" + (f"以 {low:.2f} 為防守，跌破減倉" if low else "收緊防守")
     L.append(f"  結論    {concl}")
     L.append(f"  動作    {act}")
     if big_dir == "bear" and ((setup or {}).get("plan") or {}).get("kind", "").startswith("回調買入"):
@@ -2490,7 +2502,8 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
         header = f"🟠 {symbol} 觀察訊號（空頭 {pts} 分）"
     elif resonance["alert"]:
         header = f"👀 {symbol} 觀察訊號（多頭 {pts} 分）"
-    elif resonance["score"] >= resonance["max"] * 0.7:
+    elif (resonance["score"] >= resonance["max"] * 0.7
+          and trig.get("hist_c", 0) > 0):       # 觸發時框偏空時不稱「多頭共振」
         header = f"📈 {symbol} 多頭共振"
     else:
         header = f"📊 {symbol} 市場分析"
