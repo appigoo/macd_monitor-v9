@@ -760,6 +760,7 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
     out["px"] = px; out["px_src"] = "4H 已收盤" if has4 else "日線已收盤"
     out["ema20_d"] = float(dfd["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
     out["ema50_d"] = float(dfd["Close"].ewm(span=50, adjust=False).mean().iloc[-1])
+    out["pivots_d"] = _pivot_clusters(dfd)
 
     def done(status, prio, **kw):
         out["status"], out["prio"] = status, prio; out.update(kw); return out
@@ -796,7 +797,9 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
             pb_low = min(pb_low, float(df4["Low"][m].min()))
     out["pb_low"] = pb_low
     closes_after = dfd["Close"].iloc[B["i"] + 1:]
-    broken = (px < a) or (len(closes_after) and float(closes_after.min()) < a)
+    closed_below = bool((px < a) or (len(closes_after) and float(closes_after.min()) < a))
+    broken = closed_below or pb_low < a          # 盤中最低價跌穿 A 也算失效
+    out["broken"] = broken
 
     # 回調量能：回調段平均量 ÷ 上升段平均量（<1 為健康的量縮回調）
     up_vol = dfd["Volume"].iloc[A["i"]:B["i"] + 1].mean()
@@ -867,7 +870,9 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
 
     # ── 狀態判定（規則 A 最優先）────────────────────────────
     if broken:
-        return done("❌ 跌破 A 點，波段失效", 10, notes=out["notes"] + ["收盤已跌破 A，不使用此波段的斐波那契"])
+        how = "收盤已跌破" if closed_below else f"盤中低點 {pb_low:.2f} 已跌穿"
+        return done("❌ 跌破 A 點，波段失效", 10, notes=out["notes"] + [
+            f"{how} A {a:.2f}，不使用此波段的斐波那契；等新波段形成再重畫"])
     if w_label == "走弱":
         out["plan"] = plan_wait()
         return done("⛔ 週線走弱，不買", 9, grade=None,
@@ -950,12 +955,21 @@ def setup_color(prio):
 def _f2(v):
     return "—" if v is None else f"{v:.2f}"
 
+def setup_score_text(wk):
+    """分數含結構加減分時寫出算式，避免「4 個 ✓ 卻只有 3 分」看起來像錯誤。"""
+    n = sum(1 for ok, _ in wk["checks"] if ok)
+    if wk["structure"] == "HH_HL":
+        return f"{wk['score']}分＝{n}項通過+1高低點抬高"
+    if wk["structure"] == "LH_LL":
+        return f"{wk['score']}分＝{n}項通過−1高低點下移"
+    return f"{wk['score']}分"
+
 def setup_weekly_text(wk):
     if not wk:
         return "週線資料不足"
     ok = "、".join(t for o, t in wk["checks"] if o) or "無"
     bad = "、".join(t for o, t in wk["checks"] if not o)
-    s = (f"{wk['label']}（{wk['score']} 分｜結構：{_STRUCT_TXT.get(wk['structure'], wk['structure'])}"
+    s = (f"{wk['label']}（{setup_score_text(wk)}｜結構：{_STRUCT_TXT.get(wk['structure'], wk['structure'])}"
          f"〔{wk.get('struct_src', '')}〕）｜通過：{ok}")
     if bad:
         s += f"｜未通過：{bad}"
@@ -966,13 +980,23 @@ def setup_weekly_brief(wk):
         return "資料不足"
     marks = " ".join(("✓" if ok else "✗") + t for ok, t in wk["checks"])
     st_mk = {"HH_HL": "✓高低點抬高", "LH_LL": "✗高低點下移", "mixed": "－結構不明"}[wk["structure"]]
-    return f"{wk['label']}（{wk['score']}分：{marks} {st_mk}）"
+    return f"{wk['label']}（{setup_score_text(wk)}：{marks} {st_mk}）"
 
 def setup_checks_text(checks):
     if not checks:
         return None
     name = {"candle": "轉強K線", "volume": "成交量", "ema20": "站上4H EMA20", "support": "前期支撐"}
     return [(("✓" if v["ok"] else "✗"), name[k], v["text"]) for k, v in checks.items()]
+
+def setup_zone_note(s):
+    """4H 確認旁的提示：分清「失效／尚未回到／已跌穿」回調區。"""
+    if s.get("broken"):
+        return "波段已失效，僅供紀錄"
+    if s.get("in_zone", True):
+        return ""
+    if s["ret"] < 0.382:
+        return "價格尚未回調到回調區，僅供參考"
+    return "價格已跌穿回調區（回撤超過 78.6%），僅供參考"
 
 def setup_plan_text(plan):
     if not plan:
@@ -1001,7 +1025,7 @@ def setup_card_html(symbol, s):
     rows = setup_checks_text(s.get("checks"))
     if rows:
         L.append(f"<b>③ 4H 確認</b>（{s.get('bar4_time', '')}｜{s.get('n_ok', 0)}/4）"
-                 + ("" if s.get("in_zone", True) else "　<span style='color:#999'>價格未到回調區，僅供參考</span>"))
+                 + (f"　<span style='color:#999'>{setup_zone_note(s)}</span>" if setup_zone_note(s) else ""))
         for mk, nm, tx in rows:
             c = "#2e7d4f" if mk == "✓" else "#c0392b"
             L.append(f"　　<span style='color:{c};font-weight:700'>{mk}</span> {nm}：{tx}")
@@ -1040,7 +1064,7 @@ def setup_tg_lines(s):
     rows = setup_checks_text(s.get("checks"))
     if rows:
         L.append(f"  4H 確認 {s.get('n_ok', 0)}/4：" + " ".join(f"{m}{n}" for m, n, _ in rows)
-                 + ("" if s.get("in_zone", True) else "（價格未到回調區，僅供參考）"))
+                 + (f"（{setup_zone_note(s)}）" if setup_zone_note(s) else ""))
     pt = setup_plan_text(s.get("plan"))
     if pt:
         L.append("  " + pt)
@@ -1638,7 +1662,7 @@ def build_macd_chart(df, symbol, macd, signal, hist, interval="1d", overlays=Non
                     annotation_font=dict(size=9, color=col), row=1, col=1)
 
         stp = overlays.get("setup")
-        if stp and stp.get("A"):
+        if stp and stp.get("A") and not stp.get("broken"):
             zl, zh = stp["zone"]
             if _vis(zl) or _vis(zh):
                 fig.add_hrect(y0=max(zl, _lo - _pad), y1=min(zh, _hi + _pad),
@@ -2285,7 +2309,7 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
     hs   = " ".join(f"{r['tf']}{h(r):+.2f}" for r in big)
 
     zone_txt = None
-    if setup and setup.get("zone"):
+    if setup and setup.get("zone") and setup.get("prio") not in (8, 9, 10):   # 過深／走弱／失效：不叫人等回調區
         zl, zh = setup["zone"]; zone_txt = f"{zl:.2f}～{zh:.2f}"
     s_prio = (setup or {}).get("prio", 11)
 
@@ -2395,6 +2419,34 @@ def build_trade_plan(direction, level, pts, trig, style):
     return L
 
 
+def swing_ref_lines(direction, px, atr, cascade, confirm_tfs, setup=None):
+    """波段參考位：有方向警報才列，並標出距離、盈虧比、沿途價位與大時框衝突。"""
+    if direction not in ("bull", "bear"):
+        return ["\n【波段參考位】目前無方向警報，不列多空參考位"]
+    sign = 1 if direction == "bull" else -1
+    side = "多單" if sign > 0 else "空單"
+    stop, t1, t2 = px - sign*1.5*atr, px + sign*2.0*atr, px + sign*3.5*atr
+    L = [f"\n【波段參考位（主時框 ATR）｜{side}】 收盤 {px:.2f}"]
+
+    valid = {r["tf"]: r for r in cascade if r.get("valid")}
+    big = [valid[t] for t in confirm_tfs if t in valid][-2:]
+    against = [r["tf"] for r in big if sign * r.get("hist_c", r["hist"]) < 0]
+    if against:
+        L.append(f"  ⚠️ 逆大時框：{'/'.join(against)} Hist 與{side}方向相反")
+
+    pct = lambda x: f"{(x/px - 1)*100:+.1f}%"
+    L += [f"  止損  {stop:.2f}  ({-sign*1.5:+.1f}×ATR｜{pct(stop)})",
+          f"  目標1 {t1:.2f}  ({sign*2.0:+.1f}×ATR｜{pct(t1)}｜盈虧比 {2.0/1.5:.2f})",
+          f"  目標2 {t2:.2f}  ({sign*3.5:+.1f}×ATR｜{pct(t2)}｜盈虧比 {3.5/1.5:.2f})",
+          f"  ATR   {atr:.3f}"]
+
+    between = [c for c in ((setup or {}).get("pivots_d") or []) if 0 < sign*(c["price"] - px) < sign*(t1 - px)]
+    if between:
+        between.sort(key=lambda c: sign*c["price"])
+        L.append(f"  目標1 前的日線{'壓力' if sign > 0 else '支撐'}："
+                 + "、".join(f"{c['price']:.2f}(×{c['touches']})" for c in between))
+    return L
+
 def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_price, atr_1d, plan_style="穩健", setup=None, live=None):
     atype     = resonance.get("atype","")
     trig      = resonance.get("trigger") or {}
@@ -2432,7 +2484,7 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
         aligned = (hr < 0) if direction == "bear" else (hr > 0)
         n_cf += 1; n_al += 1 if aligned else 0
         icon = "✅" if aligned else "❌"
-        lines.append(f"  {r['tf']:>3s}  {icon}  Hist {fmt(hr,3)}  D+1 {fmt(r['d1'],3)}")
+        lines.append(f"  {r['tf']:>3s}  {icon}  Hist {fmt(hr,3)}  預估下一根 {fmt(r['d1'],3)}")
 
     if trig and trig.get("valid"):
         h, d1 = trig["hist"], trig["d1"]
@@ -2449,6 +2501,7 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
         if not trig.get("last_closed", False):      # 最後一根真的還在走才顯示
             lines.append(f"  形成中 Hist {fmt(h,3)}（未收盤，僅預覽）")
         lines += [
+            "  以下 D+1～D+3 是由最近 3 根外推的未來預估，不是前幾根實際值",
             f"  D+1        {fmt(d1,3)}{warn}",
             f"  D+2        {fmt(trig['d2'],3)}",
             f"  D+3        {fmt(trig['d3'],3)}",
@@ -2509,28 +2562,8 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
         lines.append(f"【信號類型】 {atype}")
 
     if atr_1d > 0:
-        if direction == "bear":
-            stop = close_price + 1.5 * atr_1d
-            tg1  = close_price - 2.0 * atr_1d
-            tg2  = close_price - 3.5 * atr_1d
-            lines += [
-                f"\n【波段參考位（主時框 ATR）｜空單】 收盤 {close_price:.2f}",
-                f"  止損  {stop:.2f}  (+1.5×ATR)",
-                f"  目標1 {tg1:.2f}  (-2.0×ATR)",
-                f"  目標2 {tg2:.2f}  (-3.5×ATR)",
-                f"  ATR   {atr_1d:.3f}",
-            ]
-        else:
-            stop = close_price - 1.5 * atr_1d
-            tg1  = close_price + 2.0 * atr_1d
-            tg2  = close_price + 3.5 * atr_1d
-            lines += [
-                f"\n【波段參考位（主時框 ATR）｜多單】 收盤 {close_price:.2f}",
-                f"  止損  {stop:.2f}  (-1.5×ATR)",
-                f"  目標1 {tg1:.2f}  (+2.0×ATR)",
-                f"  目標2 {tg2:.2f}  (+3.5×ATR)",
-                f"  ATR   {atr_1d:.3f}",
-            ]
+        lines += swing_ref_lines(direction if resonance["alert"] else None,
+                                 close_price, atr_1d, cascade, confirm_tfs, setup)
 
     # ── v2.14 斐波那契買點掃描 ────────────────────────────
     lines += setup_tg_lines(setup)
