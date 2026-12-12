@@ -919,7 +919,9 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
         return done("⚠️ 回調過深（>78.6%）", 8, notes=out["notes"] + ["回調超過 78.6%，波段偏弱，不追"])
 
     out["plan"] = plan_pullback()
+    pending = "回調買入預案（未確認，暫不進場）"
     if checks is None:
+        out["plan"]["kind"] = pending
         return done("👀 到位待確認（缺 4H 資料）", 4, notes=out["notes"])
     need_all = in_deep
     confirmed = checks["candle"]["ok"] and (n_ok == 4 if need_all else n_ok >= 3)
@@ -930,6 +932,7 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
         st_txt = "✅ 入場確認" if weekly_ok else "🟡 到位且確認，週線盤整（輕倉）"
         return done(st_txt, 1 if weekly_ok else 3, notes=out["notes"] + [
             f"價格在{zone_txt}，4H 確認 {n_ok}/4"])
+    out["plan"]["kind"] = pending
     return done("👀 到位待確認" + ("（深回調需 4/4）" if need_all else ""), 4, notes=out["notes"] + [
         f"價格在{zone_txt}，4H 確認 {n_ok}/4，缺：" + "、".join(name[k] for k in missing)])
 
@@ -2350,6 +2353,8 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
         act = "不追多；反彈至壓力位附近減倉，等大時框轉強再談做多"
     L.append(f"  結論    {concl}")
     L.append(f"  動作    {act}")
+    if big_dir == "bear" and ((setup or {}).get("plan") or {}).get("kind", "").startswith("回調買入"):
+        L.append("  ⚠️ 下方斐波那契買入計畫與大方向相反；以本段「不抄底」為先")
     missing = [t for t in confirm_tfs if t not in valid]
     if missing:
         L.append(f"  ⚠️ {'/'.join(missing)} 資料不足，未納入大方向與共振分母")
