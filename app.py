@@ -38,7 +38,7 @@
 ║      RVOL ≥2.5 +3｜1.5–2.5 +1｜<0.8 −2（記到陰/陽方向）     ║
 ║      VWAP 方向 +1｜大時框同向每個 +1｜缺口 +3                ║
 ║      ≥5 分 🔴 警報｜3–4 分 🟠 觀察｜<3 分靜默                ║
-║  13. 訊號判定一律用「已收盤」bar，杜絕未收盤 bar 重繪誤報    ║
+║  13. 訊號判定含未收盤 bar（INCLUDE_FORMING，可改回 False）   ║
 ║  14. 時間戳修正為真正的美東時間；休市/非交易時段標註         ║
 ╚══════════════════════════════════════════════════════════════╝
 
@@ -240,9 +240,19 @@ def is_bar_forming(bar_ts, interval):
         return (bts.year, bts.month) == (ny.year, ny.month)
     return False
 
+# True＝尚未收盤的最後一根 K 線也納入表格與訊號判定（會隨價格重繪）
+# False＝舊行為：只用已收盤 K 線。回測不受此開關影響。
+INCLUDE_FORMING = True
+
+def bar_forming(bar_ts, interval):
+    """任何時框的最後一根是否仍在形成中。"""
+    if interval in _IV_MIN:
+        return intraday_bar_forming(bar_ts, interval)
+    return is_bar_forming(bar_ts, interval)
+
 def drop_forming_bar(df, interval):
-    """若最後一根尚未收盤，丟棄它，改用「上一根已收盤」的數據做顯示與計算。"""
-    if len(df) > 1 and is_bar_forming(df.index[-1], interval):
+    """INCLUDE_FORMING=False 時，丟棄尚未收盤的最後一根。"""
+    if not INCLUDE_FORMING and len(df) > 1 and is_bar_forming(df.index[-1], interval):
         return df.iloc[:-1]
     return df
 
@@ -468,7 +478,7 @@ def range_position_label(px, R, S):
     r = (px - lo) / (hi - lo)
     return "區間下段" if r < 1/3 else ("區間中段" if r < 2/3 else "區間上段")
 
-def build_sr_panel(df_c, interval, atr):
+def build_sr_panel(df_c, interval, atr, forming=False):
     """
     支撐/阻力面板所需數據（只用已收盤 K 線 df_c）。
     RVOL：日內用「過去 10 天同時段」基準，日線以上用前 20 根均量；均量＝量 ÷ RVOL。
@@ -485,7 +495,8 @@ def build_sr_panel(df_c, interval, atr):
     tbl  = calc_sr_table(df_c, atr)
     return {
         "rvol": rvol, "vol": vol, "avg_vol": (vol / rvol) if rvol else None,
-        "vp_state": vol_price_label(rvol, pct), "obv": obv_state(df_c),
+        "vp_state": ("量能累計中" if forming and (rvol is None or rvol < 1.5)
+                     else vol_price_label(rvol, pct)), "obv": obv_state(df_c),
         "table": tbl, "pos": range_position_label(tbl["px"], tbl["R"], tbl["S"]),
         "pivots": calc_pivots(df_c), "chg": chg, "pct": pct,
     }
@@ -693,8 +704,11 @@ def build_4h(df1h, now_ny=None):
     end_h, end_m = (13, 30) if last["_blk"] == 0 else (16, 0)
     end_dt = datetime(last["_day"].year, last["_day"].month, last["_day"].day,
                       end_h, end_m, tzinfo=ZoneInfo(_NY))
-    if now < end_dt:
+    forming = now < end_dt
+    if forming and not INCLUDE_FORMING:
         out = out.iloc[:-1]
+        forming = False
+    out.attrs["forming"] = forming
     return out
 
 def _scan_breakout(dfd, atr_d, lookback=20):
@@ -719,7 +733,8 @@ def _scan_breakout(dfd, atr_d, lookback=20):
     rng8   = float(hi[-8:].max() - lo[-8:].min())
     tight  = rng8 <= 2.5 * atr_d
     hl     = bool(lo[-4:].min() >= lo[-8:-4].min())
-    dry    = bool(vol[-5:].mean() <= 0.85 * vol[-20:].mean())
+    v_done = vol[:-1] if dfd.attrs.get("forming") else vol
+    dry    = bool(v_done[-5:].mean() <= 0.85 * v_done[-20:].mean())
     return {"fresh": fresh, "res": res, "near": bool(near), "tight": bool(tight),
             "higher_lows": hl, "vol_dry": dry, "rng8_atr": rng8 / atr_d,
             "base_low": float(lo[-8:].min()),
@@ -758,7 +773,8 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
     w_label = wk["label"] if wk else None
     has4 = df4 is not None and len(df4) >= 25
     px = float(df4["Close"].iloc[-1]) if has4 else float(dfd["Close"].iloc[-1])
-    out["px"] = px; out["px_src"] = "4H 已收盤" if has4 else "日線已收盤"
+    src_df = df4 if has4 else dfd
+    out["px"] = px; out["px_src"] = ("4H" if has4 else "日線") + ("未收盤" if src_df.attrs.get("forming") else "已收盤")
     out["ema20_d"] = float(dfd["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
     out["ema50_d"] = float(dfd["Close"].ewm(span=50, adjust=False).mean().iloc[-1])
     out["pivots_d"] = _pivot_clusters(dfd)
@@ -804,7 +820,8 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
 
     # 回調量能：回調段平均量 ÷ 上升段平均量（<1 為健康的量縮回調）
     up_vol = dfd["Volume"].iloc[A["i"]:B["i"] + 1].mean()
-    pb_vol = dfd["Volume"].iloc[B["i"] + 1:].mean() if len(after) else float("nan")
+    v_done = dfd["Volume"].iloc[:-1] if dfd.attrs.get("forming") else dfd["Volume"]
+    pb_vol = v_done.iloc[B["i"] + 1:].mean() if len(after) else float("nan")
     out["pb_vol_ratio"] = float(pb_vol / up_vol) if up_vol and not np.isnan(pb_vol) else None
 
     # ── 規則 C：4H 確認（4 項）─────────────────────────────
@@ -871,7 +888,7 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
 
     # ── 狀態判定（規則 A 最優先）────────────────────────────
     if broken:
-        how = "收盤已跌破" if closed_below else f"盤中低點 {pb_low:.2f} 已跌穿"
+        how = "現價／收盤已跌破" if closed_below else f"盤中低點 {pb_low:.2f} 已跌穿"
         return done("❌ 跌破 A 點，波段失效", 10, notes=out["notes"] + [
             f"{how} A {a:.2f}，不使用此波段的斐波那契；等新波段形成再重畫"])
     if w_label == "走弱":
@@ -941,6 +958,8 @@ def fetch_setup_data(symbol):
     dfw = drop_forming_bar(fetch_data(symbol, TIMEFRAME_MAP["1w"]["period"], "1wk"), "1wk")
     dfd = drop_forming_bar(fetch_data(symbol, "1y", "1d"), "1d")
     d1h = fetch_data(symbol, TIMEFRAME_MAP["1h"]["period"], "1h")
+    dfd = dfd.copy()
+    dfd.attrs["forming"] = bool(len(dfd)) and is_bar_forming(dfd.index[-1], "1d")
     return dfw, dfd, build_4h(d1h)
 
 def scan_fib_setup(symbol, reversal_atr=2.5, min_leg_atr=4.0):
@@ -1329,11 +1348,11 @@ def analyze_cascade(symbol, chain, now_ny=None):
             results.append({"tf":tf, "valid":False})
             continue
         intraday = cfg["interval"] in INTRADAY_IVS
-        # v2.16：最後一根是否已收盤。日/週/月線在抓取時已排除形成中的 bar → 一定已收盤；
-        # 日內則依美東時間判斷（盤前/盤後/週末最後一根其實已收完）。
-        last_closed = True if not intraday else (
+        # last_closed 反映真實狀態（顯示用）；use_last 決定訊號是否採用最後一根
+        last_closed = not bar_forming(df.index[-1], cfg["interval"]) if not intraday else (
             not intraday_bar_forming(df.index[-1], cfg["interval"], ny))
-        ci = -1 if last_closed else -2          # 「已收盤那根」的位置
+        use_last = last_closed or INCLUDE_FORMING
+        ci = -1 if use_last else -2             # 「訊號用那根」的位置
         macd, sig, hist = calc_macd(df["Close"])
         sts  = classify_status(hist, macd, sig)
         hv   = hist.iloc[-1]     # 最後一根（未收盤時僅顯示用）
@@ -1341,7 +1360,7 @@ def analyze_cascade(symbol, chain, now_ny=None):
         sv   = sts[-1]
 
         # ── v2.2：訊號判定一律用「已收盤」bar，避免未收盤 bar 重繪 ──
-        hist_closed = hist if (last_closed or len(hist) < 2) else hist.iloc[:-1]
+        hist_closed = hist if (use_last or len(hist) < 2) else hist.iloc[:-1]
         hc  = hist_closed.iloc[-1]
         hcp = hist_closed.iloc[-2] if len(hist_closed) > 1 else hc
         # D+1/D+2/D+3 由已收盤序列外推（= 對「當前形成中 bar」的預測，不重繪）
@@ -1388,7 +1407,7 @@ def analyze_cascade(symbol, chain, now_ny=None):
 
         # ── 斐波那契：日內丟最後一根形成中 bar（與 hist_c 同一慣例）；
         #    日/週/月線的 df 在抓取時已經過 drop_forming_bar，本身就是已收盤的 ──
-        fib_df = df if (last_closed or len(df) < 2) else df.iloc[:-1]
+        fib_df = df if (use_last or len(df) < 2) else df.iloc[:-1]
         fib    = calc_fib_levels(fib_df)
 
         results.append({
@@ -1402,6 +1421,7 @@ def analyze_cascade(symbol, chain, now_ny=None):
             "vwap":vwap_val, "below_vwap":below_vwap, "vwap_kind":vwap_kind,
             "gap_pct":gap_pct, "gap_stale":gap_stale, "bar_dn":bar_dn,
             "last_closed": last_closed, "bar_time": df.index[ci],
+            "partial": INCLUDE_FORMING and not last_closed,   # 訊號用那根的量尚未走完
             "last_bar_day": str(df.index[-1].date()),
             "trend":get_trend(mv,hv,sv),
             "atr":calc_atr(df),
@@ -1499,7 +1519,7 @@ def calc_resonance(cascade, confirm_tfs, trigger_tf):
             vp, vtxt = 0, None
             if   rvol >= 2.5: vp, vtxt =  3, f"RVOL {rvol:.1f}× 機構級 +3"
             elif rvol >= 1.5: vp, vtxt =  1, f"RVOL {rvol:.1f}× 放量 +1"
-            elif rvol <  0.8: vp, vtxt = -2, f"RVOL {rvol:.1f}× 縮量 −2"
+            elif rvol <  0.8 and not trig.get("partial"): vp, vtxt = -2, f"RVOL {rvol:.1f}× 縮量 −2"
             if vtxt:
                 if trig.get("bar_dn"):
                     bear_pts += vp; bear_dt.append(vtxt)
@@ -1789,7 +1809,7 @@ def build_cascade_chart(cascade):
 # ══════════════════════════════════════════════════════════════
 # MACD 表格
 # ══════════════════════════════════════════════════════════════
-def build_macd_table(df, n=10):
+def build_macd_table(df, n=10, forming=False):
     macd, signal, hist = calc_macd(df["Close"])
     sts = classify_status(hist, macd, signal)
     d1,d2,d3 = predict_next3(hist)
@@ -1801,7 +1821,7 @@ def build_macd_table(df, n=10):
         st  = sts[-n:][i]
         last= i == len(tail)-1
         rows.append({
-            "日線":  tail.index[i].strftime("%m/%d"),
+            "日線":  tail.index[i].strftime("%m/%d") + (" ⏳" if forming and last else ""),
             "收盤":  f"{tail['Close'].iloc[i]:.2f}",
             "MACD":  fmt(m,3),
             "Hist":  fmt(h,3),
@@ -2007,7 +2027,9 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
                  "（穩健＝等收盤確認、1.5×ATR 止損；激進＝訊號 bar 即進場、1.0×ATR 止損）")
     if rank_data and any(r.get("setup") for r in rank_data):
         L.append("- 買點掃描資料：週線（2 年）、日線（1 年）、4H（由 1h 合成，美股每日 2 根）")
-    L.append("- 所有訊號判定只用「已收盤」K 線；標示「形成中」的數值是尚未收盤的預覽，請勿當成確認訊號")
+    L.append("- 訊號判定包含尚未收盤的最新 K 線：盤中數值與訊號可能隨價格改變甚至消失，"
+             "請勿當成收盤確認；未收盤時量能不做「縮量」扣分" if INCLUDE_FORMING else
+             "- 所有訊號判定只用「已收盤」K 線")
     L.append("- Hist＝MACD 柱狀圖；D+1/D+2/D+3＝以最近 3 根線性外推的未來 3 根預測值")
 
     # ── 評分規則 ───────────────────────────────────────────
@@ -2015,7 +2037,7 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
     L.append("## 評分規則（請據此解讀分數）")
     L.append("- 事件分：Histogram 翻轉 +2｜D+1 預測翻轉 +1｜動能加速（連 3 根遞減/遞增且幅度 >1.5σ）+2｜開盤缺口 ≥1.5% +3")
     L.append("- 確認時框同向：每個 +1")
-    L.append("- 量能（依已收盤 K 線陰/陽記方向）：RVOL ≥2.5 +3｜1.5–2.5 +1｜<0.8 −2（縮量壓制訊號）")
+    L.append("- 量能（依最新 K 線陰/陽記方向）：RVOL ≥2.5 +3｜1.5–2.5 +1｜<0.8 −2（縮量壓制訊號）")
     L.append("- VWAP 位置：價格在 VWAP 下方 → 空方 +1；上方 → 多方 +1")
     L.append("- 斐波那契：價格距 38.2/50/61.8/78.6% 任一回撤位 ≤0.5×ATR → 該位為支撐＝多方加分、為壓力＝空方加分；61.8% +2、其餘 +1")
     L.append("- 缺口新鮮度：日內缺口只在「發生當日盤中」計分；盤前/盤後/隔日看到的舊缺口只顯示、不計分")
@@ -2032,7 +2054,7 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
     L.append("- 規則 B（日線）：用 ZigZag（反轉門檻＝N×日線ATR）自動識別擺動高低點，取最近一個幅度 ≥ M×ATR 的"
              "上升波段 A（低）→ B（高）；回調區＝38.2%～61.8%，深回調區＝61.8%～78.6%（需 4/4 確認），"
              ">78.6% 視為過深，收盤跌破 A 波段失效。延伸目標：127.2% / 161.8%（由 A 往上量）。")
-    L.append("- 規則 C（4H 確認，只用已收盤 4H）：①轉強 K 線（收陽並突破前根高點／陽包陰／長下影錘子線）"
+    L.append("- 規則 C（4H 確認，含未收盤 4H）：①轉強 K 線（收陽並突破前根高點／陽包陰／長下影錘子線）"
              "②成交量 ≥ 同類 4H 均量 1.2× 且收陽 ③收盤站上 4H EMA20 ④回調區內有已守住的日線前期支撐。"
              "回調區須 4 項中至少 3 項（且必含轉強 K 線）才判「入場確認」，否則續等。")
     L.append("- 爆升前：以 20 日高（Donchian）判斷——收盤突破 20 日高且 RVOL≥1.5＝突破成立；"
@@ -2144,7 +2166,7 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
         # 價格 / ATR
         pp = [f"主時框({main_tf})最新收盤 {r['close']:.2f}"]
         if r.get("close_c") is not None:
-            pp.append(f"觸發時框已收盤價 {r['close_c']:.2f}")
+            pp.append(f"觸發時框訊號用價 {r['close_c']:.2f}")
         if trig.get("close") is not None:
             pp.append(f"觸發時框即時價 {trig['close']:.2f}")
         if r.get("live"):
@@ -2175,11 +2197,12 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
         vp = []
         if r.get("rvol") is not None:
             rv  = r["rvol"]
-            tag = "機構級" if rv >= 2.5 else ("放量" if rv >= 1.5 else ("縮量" if rv < 0.8 else "正常"))
+            tag = "機構級" if rv >= 2.5 else ("放量" if rv >= 1.5 else (
+                "累計中" if trig.get("partial") else ("縮量" if rv < 0.8 else "正常")))
             vp.append(f"RVOL {rv:.2f}×（{tag}）")
         if r.get("vwap") and r.get("below_vwap") is not None:
             cc = r.get("close_c", r["close"])
-            vp.append(f"{r.get('vwap_kind') or 'VWAP'} {r['vwap']:.2f}，已收盤價 {cc:.2f} 在"
+            vp.append(f"{r.get('vwap_kind') or 'VWAP'} {r['vwap']:.2f}，訊號用價 {cc:.2f} 在"
                       f"{'下方' if r['below_vwap'] else '上方'} {abs(cc/r['vwap']-1)*100:.2f}%")
         if vp:
             L.append("- 量能與位置：" + "｜".join(vp))
@@ -2208,8 +2231,8 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
 
         # 觸發時框明細
         if trig.get("valid"):
-            L.append(f"- 觸發時框 {trigger_tf} Histogram：已收盤 {sg(trig.get('hist_c'))}"
-                     f"（前根 {sg(trig.get('hist_c_prev'))}）｜形成中 {sg(trig.get('hist'))}"
+            L.append(f"- 觸發時框 {trigger_tf} Histogram：訊號用 {sg(trig.get('hist_c'))}"
+                     f"（前根 {sg(trig.get('hist_c_prev'))}）｜最新 {sg(trig.get('hist'))}"
                      f"｜D+1 {sg(trig.get('d1'))} / D+2 {sg(trig.get('d2'))} / D+3 {sg(trig.get('d3'))}")
             fl = []
             if trig.get("accel_dn"): fl.append("空頭加速（>1.5σ）")
@@ -2246,7 +2269,7 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
             )
             L.append(f"- 各時框 Histogram：{tf_line}")
             L.append("")
-            L.append("| 時框 | 角色 | Hist(已收盤) | Hist(形成中) | D+1 | D+2 | D+3 | 狀態 | 趨勢 | ATR |")
+            L.append("| 時框 | 角色 | Hist(訊號用) | Hist(最新) | D+1 | D+2 | D+3 | 狀態 | 趨勢 | ATR |")
             L.append("|---|---|---|---|---|---|---|---|---|---|")
             for c in casc:
                 L.append(f"| {c['tf']} | {c.get('role') or '—'} | {sg(c.get('hist'))} | "
@@ -2329,8 +2352,8 @@ def build_verdict(cascade, confirm_tfs, trigger_tf, resonance, setup=None, state
 
     L = ["\n【綜合判斷】"]
     bd = {"bull": "多頭", "bear": "空頭", "mixed": "分歧"}[big_dir]
-    L.append(f"  大方向  {names} 已收盤 Hist（{hs}）→ {bd}")
-    L.append(f"  短線    {trigger_tf} 已收盤 Hist {h(trig):+.3f} → {'偏多' if short_dir == 'bull' else '偏空'}"
+    L.append(f"  大方向  {names} Hist（{hs}）→ {bd}")
+    L.append(f"  短線    {trigger_tf} Hist {h(trig):+.3f} → {'偏多' if short_dir == 'bull' else '偏空'}"
              + (f"｜警報：{'空頭' if alert_dir == 'bear' else '多頭'}{'（紅）' if resonance.get('level') == 'red' else '（橙）'}"
                 if alert_dir else "｜無警報"))
 
@@ -2551,9 +2574,9 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
         bt_txt = f"（{bt:%m-%d %H:%M} 棒）" if hasattr(bt, "strftime") else ""
         lines += [
             f"\n【觸發時框 {trigger_tf}】",
-            f"  已收盤 Hist {fmt(hc,3)}{bt_txt}  ← 訊號判定用",
+            f"  {'未收盤' if trig.get('partial') else '已收盤'} Hist {fmt(hc,3)}{bt_txt}  ← 訊號判定用",
         ]
-        if not trig.get("last_closed", False):      # 最後一根真的還在走才顯示
+        if not INCLUDE_FORMING and not trig.get("last_closed", False):
             lines.append(f"  形成中 Hist {fmt(h,3)}（未收盤，僅預覽）")
         lines += [
             "  以下 D+1～D+3 是由最近 3 根外推的未來預估，不是前幾根實際值",
@@ -2566,7 +2589,8 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
         vparts = []
         rv = trig.get("rvol")
         if rv is not None:
-            tag = "機構級 🔥" if rv >= 2.5 else ("放量" if rv >= 1.5 else ("縮量" if rv < 0.8 else "正常"))
+            tag = "機構級 🔥" if rv >= 2.5 else ("放量" if rv >= 1.5 else (
+                "累計中" if trig.get("partial") else ("縮量" if rv < 0.8 else "正常")))
             vparts.append(f"RVOL  {rv:.2f}×（{tag}）")
         vw = trig.get("vwap")
         if vw:
@@ -2576,7 +2600,7 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
             if kind == "當日VWAP" and trig.get("last_bar_day") != ny.strftime("%Y-%m-%d"):
                 kind = "前一交易日VWAP"
             cc = trig.get("close_c", trig["close"])
-            vparts.append(f"{kind}  {vw:.2f}（已收盤價 {cc:.2f} 在{pos} {dist:.2f}%）")
+            vparts.append(f"{kind}  {vw:.2f}（{'現價' if trig.get('partial') else '已收盤價'} {cc:.2f} 在{pos} {dist:.2f}%）")
         gp = trig.get("gap_pct")
         if gp is not None and abs(gp) >= 0.003:
             vparts.append(f"缺口  {gp*100:+.2f}%" + ("（非今日盤中，已過期，不計分）" if trig.get("gap_stale") else ""))
@@ -2626,6 +2650,8 @@ def build_tg_msg(symbol, cascade, resonance, confirm_tfs, trigger_tf, close_pric
     # ── v2.2：真正的美東時間 + 休市標註 ────────────────────
     if state != "盤中":
         lines.insert(2, f"⏸ 目前{state}，以下為最近一個交易日的已收盤數據")
+    if any(not r.get("last_closed", True) for r in cascade if r.get("valid")):
+        lines.insert(2, "⏳ 含未收盤 K 線，訊號可能在收盤前改變")
     lines.append(f"\n📅 {ny.strftime('%Y-%m-%d %H:%M')} ET")
     return "\n".join(lines)
 
@@ -3298,7 +3324,8 @@ for symbol in symbols:
         st.markdown("---")
         continue
 
-    df_t, macd_s, sig_s, hist_s = build_macd_table(df_main, n=10)
+    main_forming = bar_forming(df_main.index[-1], tf_cfg["interval"])
+    df_t, macd_s, sig_s, hist_s = build_macd_table(df_main, n=10, forming=main_forming)
     last      = df_t.iloc[-1]
     macd_val  = float(last["MACD"].replace("+",""))
     hist_val  = last["_h"]
@@ -3324,7 +3351,7 @@ for symbol in symbols:
     with c1:
         dc,ds = ("pos","▲") if chg>=0 else ("neg","▼")
         st.markdown(f"""<div class="metric-card">
-            <div class="label">收盤 ({main_tf})</div>
+            <div class="label">{"現價・未收盤" if main_forming else "收盤"} ({main_tf})</div>
             <div class="value">{close_val:.2f}</div>
             <div class="sub {dc}">{ds} {chg:+.2f} ({pct:+.2f}%)</div>
             {live_card_html}
@@ -3354,9 +3381,9 @@ for symbol in symbols:
     srp = None
     if show_srp:
         _iv = tf_cfg["interval"]
-        _closed_ok = (_iv not in INTRADAY_IVS) or (not intraday_bar_forming(df_main.index[-1], _iv))
+        _closed_ok = INCLUDE_FORMING or (_iv not in INTRADAY_IVS) or (not intraday_bar_forming(df_main.index[-1], _iv))
         _df_c = df_main if (_closed_ok or len(df_main) < 2) else df_main.iloc[:-1]
-        srp = build_sr_panel(_df_c, _iv, atr_main)
+        srp = build_sr_panel(_df_c, _iv, atr_main, forming=bar_forming(_df_c.index[-1], _iv))
         if srp:
             _ctx = {"close": float(_df_c["Close"].iloc[-1]), "chg": srp["chg"], "pct": srp["pct"],
                     "macd": macd_val, "hist": hist_val, "d1": d1, "status": status_v, "trend": trend}
@@ -3372,7 +3399,7 @@ for symbol in symbols:
             st.markdown(pivots_html(srp["pivots"]), unsafe_allow_html=True)
 
     # ── v2.10 斐波那契面板（主時框，已收盤 K 線）────────────────
-    fib_main = calc_fib_levels(df_main.iloc[:-1] if (tf_cfg["interval"] in INTRADAY_IVS and len(df_main) > 1) else df_main)
+    fib_main = calc_fib_levels(df_main.iloc[:-1] if (not INCLUDE_FORMING and tf_cfg["interval"] in INTRADAY_IVS and len(df_main) > 1) else df_main)
     if fib_main:
         sw_txt = "上升段回撤（找支撐）" if fib_main["swing"] == "up" else "下降段反彈（找壓力）"
         rows_html = ""
@@ -3446,7 +3473,7 @@ for symbol in symbols:
                     </div>
                     <div class="alert-body">
                     {atype}<br>
-                    {trigger_tf} Histogram（已收盤）前根 <b>{hcp_v:+.3f}</b> → 現在
+                    {trigger_tf} Histogram 前根 <b>{hcp_v:+.3f}</b> → 現在
                     <b style="color:#c0392b">{hc_v:+.3f}</b>｜D+1 預測
                     <b style="color:#c0392b">{d1_v:+.3f}</b><br>
                     <br><b>評分明細：</b><br>{det_html}
@@ -3461,7 +3488,7 @@ for symbol in symbols:
                     </div>
                     <div class="alert-body">
                     {atype}<br>
-                    {trigger_tf} Histogram（已收盤）現在 <b>{hc_v:+.3f}</b>｜D+1 預測
+                    {trigger_tf} Histogram 現在 <b>{hc_v:+.3f}</b>｜D+1 預測
                     <b style="color:#3d8b5e">{d1_v:+.3f}</b><br>
                     <br><b>評分明細：</b><br>{det_html}
                     <br><b>交易建議（{plan_style}）：</b><br>{plan_html}
@@ -3536,6 +3563,8 @@ for symbol in symbols:
     # ── MACD 表格 ────────────────────────────────────────────
     st.markdown("#### 📋 近 10 根 K 線 MACD 分析")
     st.markdown(render_table(df_t), unsafe_allow_html=True)
+    if main_forming:
+        st.caption("⏳ 最後一列尚未收盤，已納入 MACD 計算與訊號判定；收盤前數值與訊號可能改變。")
     if live:
         st.markdown(live_row_html(live), unsafe_allow_html=True)
     st.markdown("<br>", unsafe_allow_html=True)
@@ -3545,7 +3574,7 @@ for symbol in symbols:
         cdf = df_main.tail(60)
         # 疊加線：日內主時框丟掉形成中的最後一根（與其他訊號同一慣例）
         _intr = tf_cfg["interval"] in INTRADAY_IVS
-        _ref  = df_main.iloc[:-1] if (_intr and len(df_main) > 1) else df_main
+        _ref  = df_main.iloc[:-1] if (not INCLUDE_FORMING and _intr and len(df_main) > 1) else df_main
         overlays = {}
         if show_fib:
             overlays["fib"] = calc_fib_levels(_ref)
@@ -3639,7 +3668,7 @@ for symbol in symbols:
 # ── v2.14 斐波那契買點掃描總表 ───────────────────────────────────
 if setup_results:
     st.markdown("## 🎯 斐波那契買點掃描")
-    st.caption("週線定方向 → 日線 ZigZag 找 A→B 波段與回調區 → 4H 已收盤 K 線確認入場。"
+    st.caption("週線定方向 → 日線 ZigZag 找 A→B 波段與回調區 → 4H K 線確認入場（含未收盤，⏳ 期間結果可能改變）。"
                "排序：✅入場確認 > 🚀突破成立 > 🟡週線盤整輕倉 > 👀到位待確認 > 🎯蓄勢 > ⏳等待 > ⚠️過深 > ⛔週線走弱 > ❌波段失效。")
     st.dataframe(pd.DataFrame(setup_table_rows(setup_results)), hide_index=True,
                  use_container_width=True)
