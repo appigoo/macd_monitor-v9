@@ -1312,10 +1312,36 @@ def _fetch_one(store, symbol, period, interval, ttl):
     return df
 
 
+def backfill_daily(daily, hourly):
+    """
+    Yahoo 日線偶爾缺最新的交易日（未更新或含空值被 dropna 丟掉）。
+    用 1h 線合成缺少的日子；合成日期記在 attrs["filled"] 供畫面標示。
+    合成值可能與官方日線略有出入（收盤競價、成交量）。
+    """
+    if daily.empty or hourly.empty:
+        return daily
+    days = hourly.index.normalize()
+    if daily.index.tz is not None:
+        days = days.tz_convert(daily.index.tz).normalize()
+    else:
+        days = days.tz_localize(None)
+    missing = days > daily.index[-1].normalize()
+    if not missing.any():
+        return daily
+    add = hourly[missing].groupby(days[missing]).agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+    out = pd.concat([daily, add])
+    out.attrs["filled"] = [d.strftime("%m/%d") for d in add.index]
+    return out
+
+
 def fetch_data(symbol, period, interval):
     """共享快取 + 分級 TTL；失敗時保留上次成功的數據。"""
     store = _data_store()
     df = _fetch_one(store, symbol, period, interval, _ttl_for(interval))
+    if interval == "1d":
+        cfg = TIMEFRAME_MAP["1h"]
+        df = backfill_daily(df, _fetch_one(store, symbol, cfg["period"], "1h", _ttl_for("1h")))
     st.session_state["_last_any_fetch_ts"] = store["last_fetch"] or time.time()
     return df
 
@@ -3563,6 +3589,8 @@ for symbol in symbols:
     # ── MACD 表格 ────────────────────────────────────────────
     st.markdown("#### 📋 近 10 根 K 線 MACD 分析")
     st.markdown(render_table(df_t), unsafe_allow_html=True)
+    if df_main.attrs.get("filled"):
+        st.caption("🧩 " + "、".join(df_main.attrs["filled"]) + " 的日線 Yahoo 未提供，以 1 小時線合成（收盤與成交量可能與官方略有出入）。")
     if main_forming:
         st.caption("⏳ 最後一列尚未收盤，已納入 MACD 計算與訊號判定；收盤前數值與訊號可能改變。")
     if live:
