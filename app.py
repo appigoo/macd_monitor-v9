@@ -1248,6 +1248,16 @@ def nd_badge(status):
 def fmt(v, d=3):
     return f"{v:+.{d}f}"
 
+def fmt_vol(v):
+    """成交量縮寫：1.23B / 12.34M / 123.4K；缺值顯示 —。"""
+    if v is None or pd.isna(v):
+        return "—"
+    a = abs(float(v))
+    if a >= 1e9: return f"{a/1e9:.2f}B"
+    if a >= 1e6: return f"{a/1e6:.2f}M"
+    if a >= 1e3: return f"{a/1e3:.1f}K"
+    return f"{a:.0f}"
+
 def pc(v):
     if v == "—": return "<td>—</td>"
     fv = float(v.replace("+",""))
@@ -2125,6 +2135,7 @@ def build_macd_table(df, n=10, forming=False):
         rows.append({
             "日線":  tail.index[i].strftime("%m/%d") + (" ⏳" if forming and last else ""),
             "收盤":  f"{tail['Close'].iloc[i]:.2f}",
+            "成交量": fmt_vol(tail['Volume'].iloc[i]),
             "MACD":  fmt(m,3),
             "Hist":  fmt(h,3),
             "狀態":  st,
@@ -2205,14 +2216,14 @@ def live_row_html(lq):
         f'</tr></tbody></table>')
 
 def render_table(df_t):
-    cols = ["日線","收盤","MACD","Hist","狀態","下一交易日","D+1","D+2","D+3"]
+    cols = ["日線","收盤","成交量","MACD","Hist","狀態","下一交易日","D+1","D+2","D+3"]
     hdr  = "".join(f"<th>{c}</th>" for c in cols)
     body = ""
     for _, r in df_t.iterrows():
         hc = "cell-pos" if r["_h"]>=0 else "cell-neg"
         mc = "cell-pos" if float(r["MACD"].replace("+",""))>=0 else "cell-neg"
         body += f"""<tr>
-            <td>{r['日線']}</td><td>{r['收盤']}</td>
+            <td>{r['日線']}</td><td>{r['收盤']}</td><td>{r['成交量']}</td>
             <td class="{mc}">{r['MACD']}</td>
             <td class="{hc}">{r['Hist']}</td>
             <td>{badge_html(r['狀態'])}</td>
@@ -2608,10 +2619,10 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
         if mrows:
             L.append(f"- 主時框 {main_tf} 近 {len(mrows)} 根 K 線 MACD：")
             L.append("")
-            L.append("| 日期 | 收盤 | MACD | Hist | 狀態 |")
-            L.append("|---|---|---|---|---|")
+            L.append("| 日期 | 收盤 | 成交量 | MACD | Hist | 狀態 |")
+            L.append("|---|---|---|---|---|---|")
             for m in mrows:
-                L.append(f"| {m['date']} | {m['close']} | {m['macd']} | {m['hist']} | {m['status']} |")
+                L.append(f"| {m['date']} | {m['close']} | {m.get('volume', '—')} | {m['macd']} | {m['hist']} | {m['status']} |")
             L.append("")
 
     L.append("")
@@ -3951,7 +3962,7 @@ for symbol in symbols:
             ],
             "trig": trig_d,
             "macd_rows": [
-                {"date": x["日線"], "close": x["收盤"], "macd": x["MACD"],
+                {"date": x["日線"], "close": x["收盤"], "volume": x["成交量"], "macd": x["MACD"],
                  "hist": x["Hist"], "status": x["狀態"]}
                 for _, x in df_t.iterrows()
             ],
