@@ -64,6 +64,7 @@ from datetime import datetime, time as dtime
 import requests
 import time
 import hashlib
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
@@ -1356,6 +1357,281 @@ def prefetch_all(specs, max_workers=6):
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         list(ex.map(lambda j: _fetch_one(store, j[0], j[1], j[2], ttl[j[2]]), jobs))
     st.session_state["_last_any_fetch_ts"] = store["last_fetch"] or time.time()
+
+
+# ══════════════════════════════════════════════════════════════
+# v3.2 基本面：近 20 季營收／營業利潤（顯示在 MACD 圖表下方）
+#   資料源：SEC EDGAR companyfacts（美股申報公司，可回溯 20 季；Q4 由年報減前三季推得）
+#   備援：yfinance quarterly_income_stmt（TSM／NIO 等外國發行人，通常只有最近 4–5 季）
+#   SEC 要求 User-Agent 帶聯絡方式，請設環境變數  SEC_USER_AGENT="MyApp you@email.com"
+# ══════════════════════════════════════════════════════════════
+SEC_UA = os.environ.get("SEC_USER_AGENT", "MACD-Cascade-App admin@example.com")
+_FUND_TTL = 6 * 3600          # 財報一季才更新一次，6 小時重抓足夠
+_SEC_REV_TAGS = ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                 "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet"]
+_SEC_OP_TAGS = ["OperatingIncomeLoss"]
+
+
+@st.cache_resource
+def _fund_store():
+    return {"lock": threading.Lock(), "data": {}, "cik": None}
+
+
+def _sec_get(url):
+    r = requests.get(url, headers={"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"},
+                     timeout=25)
+    r.raise_for_status()
+    return r.json()
+
+
+def _sec_cik(store, symbol):
+    with store["lock"]:
+        m = store["cik"]
+    if m is None:
+        raw = _sec_get("https://www.sec.gov/files/company_tickers.json")
+        m = {v["ticker"].upper(): int(v["cik_str"]) for v in raw.values()}
+        with store["lock"]:
+            store["cik"] = m
+    s = symbol.upper()
+    return m.get(s) or m.get(s.replace("-", ".")) or m.get(s.replace(".", "-"))
+
+
+def _sec_quarters(rows):
+    """
+    從 SEC facts 的單一概念取出「單季」數值：
+      · 期間 80–100 天 → 直接視為一季（同一季多次申報以最新申報為準）
+      · Q4 沒有單獨申報 → 用 350–380 天的全年值減去同一財年前三季
+    回傳 pd.Series（index＝季度結束日）。
+    """
+    qd, ad = {}, {}
+    for r in sorted(rows, key=lambda r: r.get("filed", "")):
+        if "start" not in r or "end" not in r or r.get("val") is None:
+            continue
+        s, e = pd.Timestamp(r["start"]), pd.Timestamp(r["end"])
+        d = (e - s).days
+        if 80 <= d <= 100:
+            qd[e] = (s, float(r["val"]))
+        elif 350 <= d <= 380:
+            ad[e] = (s, float(r["val"]))
+    out = {e: v for e, (s, v) in qd.items()}
+    for e, (s, tot) in ad.items():
+        if e in out:
+            continue
+        inside = [v for qe, (qs, v) in qd.items()
+                  if qs >= s - pd.Timedelta(days=5) and qe <= e - pd.Timedelta(days=60)]
+        if len(inside) == 3:
+            out[e] = tot - sum(inside)
+    return pd.Series(out).sort_index() if out else None
+
+
+def _sec_series(facts, tags):
+    """多個概念標籤合併（公司會中途換標籤）：依序優先，後面的只補缺口。"""
+    us = facts.get("facts", {}).get("us-gaap", {})
+    merged = None
+    for tag in tags:
+        rows = (us.get(tag) or {}).get("units", {}).get("USD")
+        if not rows:
+            continue
+        s = _sec_quarters(rows)
+        if s is None:
+            continue
+        merged = s if merged is None else merged.combine_first(s)
+    return merged
+
+
+def _fund_from_sec(store, symbol):
+    cik = _sec_cik(store, symbol)
+    if cik is None:
+        return None
+    facts = _sec_get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json")
+    rev = _sec_series(facts, _SEC_REV_TAGS)
+    if rev is None or len(rev) < 4:
+        return None
+    return {"rev": rev, "op": _sec_series(facts, _SEC_OP_TAGS), "src": "SEC EDGAR",
+            "ccy": "USD", "name": facts.get("entityName", symbol)}
+
+
+def _fund_from_yf(symbol):
+    t = yf.Ticker(symbol)
+    df = t.quarterly_income_stmt
+    if df is None or df.empty:
+        return None
+
+    def pick(names):
+        for n in names:
+            if n in df.index:
+                s = df.loc[n].dropna().astype(float)
+                if len(s):
+                    s.index = pd.DatetimeIndex(pd.to_datetime(s.index)).tz_localize(None)
+                    return s.sort_index()
+        return None
+
+    rev = pick(["Total Revenue", "Operating Revenue"])
+    if rev is None or len(rev) < 2:
+        return None
+    ccy = "USD"
+    try:
+        ccy = (t.get_info() or {}).get("financialCurrency") or "USD"
+    except Exception:
+        pass
+    return {"rev": rev, "op": pick(["Operating Income", "Total Operating Income As Reported"]),
+            "src": "yfinance（僅近幾季）", "ccy": ccy, "name": symbol}
+
+
+def fetch_fundamentals(symbol, store=None):
+    """執行緒安全（不碰 st.session_state）；成功快取 6 小時，失敗 10 分鐘後再試並保留舊資料。"""
+    store = store or _fund_store()
+    now = time.time()
+    with store["lock"]:
+        ent = store["data"].get(symbol)
+    if ent and now - ent["ts"] < _FUND_TTL:
+        return ent
+    res, errs = None, []
+    try:
+        res = _fund_from_sec(store, symbol)
+    except Exception as e:
+        errs.append(f"SEC {type(e).__name__}: {str(e)[:60]}")
+    if res is None:
+        try:
+            res = _fund_from_yf(symbol)
+        except Exception as e:
+            errs.append(f"yfinance {type(e).__name__}: {str(e)[:60]}")
+    if res is None and ent and ent.get("res"):
+        new = {"res": ent["res"], "err": None, "ts": now - _FUND_TTL + 600}
+    else:
+        new = {"res": res, "err": ("；".join(errs) or None) if res is None else None,
+               "ts": now if res else now - _FUND_TTL + 600}
+    with store["lock"]:
+        store["data"][symbol] = new
+    return new
+
+
+def _qlabel(ts):
+    """期間結束日 → 日曆季度標籤（往前推 10 天，避免 4/1、1/3 這類財季尾日被算進下一季）。"""
+    t = ts - pd.Timedelta(days=10)
+    return f"{t.year}Q{(t.month - 1) // 3 + 1}"
+
+
+def _fmt_money(v, ccy="USD"):
+    if v is None or pd.isna(v):
+        return "—"
+    pre = "$" if ccy == "USD" else f"{ccy} "
+    sg, a = ("-" if v < 0 else ""), abs(v)
+    return f"{sg}{pre}{a/1e8:,.0f} 億" if a >= 1e8 else f"{sg}{pre}{a/1e6:,.1f} 百萬"
+
+
+def fund_summary(res, n=20):
+    rev = res["rev"].tail(n)
+    if len(rev) < 4:
+        return None
+    op = res.get("op")
+    op = op.reindex(rev.index) if op is not None else pd.Series(np.nan, index=rev.index)
+    o4 = op.iloc[-4:]
+    ttm_rev = float(rev.iloc[-4:].sum())
+    ttm_op = float(o4.sum()) if o4.notna().all() else None
+    prev_rev = prev_op = None
+    if len(rev) >= 8:
+        prev_rev = float(rev.iloc[-8:-4].sum())
+        po = op.iloc[-8:-4]
+        prev_op = float(po.sum()) if po.notna().all() else None
+    yoy = None
+    if len(rev) >= 5 and 340 <= (rev.index[-1] - rev.index[-5]).days <= 390 and rev.iloc[-5] > 0:
+        yoy = float(rev.iloc[-1] / rev.iloc[-5] - 1)
+    return {"rev": rev, "op": op, "n": len(rev), "ttm_rev": ttm_rev, "ttm_op": ttm_op,
+            "prev_rev": prev_rev, "prev_op": prev_op, "yoy": yoy,
+            "margin": (ttm_op / ttm_rev) if (ttm_op is not None and ttm_rev > 0) else None,
+            "prev_margin": ((prev_op / prev_rev) if (prev_op is not None and prev_rev and prev_rev > 0)
+                            else None),
+            "rng": f"{_qlabel(rev.index[-4])} – {_qlabel(rev.index[-1])}",
+            "last_label": _qlabel(rev.index[-1])}
+
+
+def build_fund_chart(s, ccy="USD"):
+    """左：季度營收；右：季度營業利潤。最近四季深色、其餘淺色（營業虧損為紅色）。"""
+    rev, op = s["rev"], s["op"]
+    labels = [_qlabel(t) for t in rev.index]
+    has_op = bool(op.notna().any())
+    mx = float(max(rev.abs().max(), op.abs().max() if has_op else 0))
+    div, unit = (1e8, "億") if mx >= 1e8 else (1e6, "百萬")
+    pre = "$" if ccy == "USD" else f"{ccy} "
+    n = len(rev)
+    LIGHT, DARK, NEG = "#5bbcec", "#1b7fd9", "#c0392b"
+
+    def span(series):
+        v = series.dropna()
+        if len(v) < 2:
+            return ""
+        return f"　{pre}{v.iloc[0]/div:,.0f} {unit} → {pre}{v.iloc[-1]/div:,.0f} {unit}"
+
+    titles = ["季度營收" + span(rev)] + (["季度營業利潤" + span(op)] if has_op else [])
+    fig = make_subplots(rows=1, cols=len(titles), subplot_titles=titles, horizontal_spacing=0.07)
+
+    def add(series, col):
+        y = (series / div).values
+        colors = [NEG if (pd.notna(v) and v < 0) else (DARK if i >= n - 4 else LIGHT)
+                  for i, v in enumerate(series.values)]
+        fig.add_trace(go.Bar(x=labels, y=y, marker_color=colors, showlegend=False,
+                             hovertemplate="%{x}<br>" + pre + "%{y:,.1f} " + unit + "<extra></extra>"),
+                      row=1, col=col)
+
+    add(rev, 1)
+    if has_op:
+        add(op, 2)
+    yrs = [l for l in labels if l.endswith("Q1")]
+    tv, tt = (yrs, [l[:4] for l in yrs]) if len(yrs) >= 2 else (labels, labels)
+    xcfg = dict(type="category", tickvals=tv, ticktext=tt, gridcolor="#e8e3da")
+    fig.update_layout(
+        paper_bgcolor="#fff8f0", plot_bgcolor="#fff8f0",
+        font=dict(family="IBM Plex Mono, Noto Sans TC", color="#2c2c2c", size=11),
+        margin=dict(l=10, r=10, t=38, b=10), height=270, bargap=0.25,
+        xaxis=xcfg, **({"xaxis2": xcfg} if has_op else {}))
+    fig.update_yaxes(gridcolor="#e8e3da", zeroline=True, zerolinecolor="#c0bbb2")
+    fig.update_annotations(font=dict(size=12, color="#555"), xanchor="left")
+    return fig
+
+
+def render_fundamentals(symbol, fd):
+    res = (fd or {}).get("res")
+    if not res:
+        msg = f"{symbol} 沒有可用的財報數據（ETF／槓桿 ETF，或資料源未提供）"
+        if fd and fd.get("err"):
+            msg += f"｜{fd['err']}"
+        st.info(msg)
+        return
+    s = fund_summary(res)
+    if s is None:
+        st.info(f"{symbol} 財報不足 4 季，無法計算近四季合計")
+        return
+    ccy = res.get("ccy", "USD")
+    cls = lambda v: "pos" if v >= 0 else "neg"
+
+    def delta(cur, prev):
+        if cur is None or prev is None or prev <= 0:
+            return "—"
+        d = (cur / prev - 1) * 100
+        return f'<span class="{cls(d)}">{d:+.1f}%</span> 較前四季'
+
+    m, pm = s["margin"], s["prev_margin"]
+    cards = [
+        ("近四季營收", _fmt_money(s["ttm_rev"], ccy), "", delta(s["ttm_rev"], s["prev_rev"])),
+        ("近四季營業利潤", _fmt_money(s["ttm_op"], ccy), "" if s["ttm_op"] is None else cls(s["ttm_op"]),
+         delta(s["ttm_op"], s["prev_op"])),
+        ("營業利益率（近四季）", "—" if m is None else f"{m*100:.1f}%", "",
+         "—" if pm is None else f"前四季 {pm*100:.1f}%"),
+        (f"最新一季營收（{s['last_label']}）", _fmt_money(float(s["rev"].iloc[-1]), ccy), "",
+         "—" if s["yoy"] is None else f'<span class="{cls(s["yoy"])}">{s["yoy"]*100:+.1f}%</span> 年增'),
+    ]
+    st.caption(f"最近四個季度 · {s['rng']}｜資料來源：{res['src']}｜季度依財季結束日換算為日曆季度")
+    for col, (lab, val, vcls, sub) in zip(st.columns(4), cards):
+        col.markdown(f'<div class="metric-card"><div class="label">{lab}</div>'
+                     f'<div class="value {vcls}" style="font-size:20px">{val}</div>'
+                     f'<div class="sub">{sub}</div></div>', unsafe_allow_html=True)
+    st.plotly_chart(build_fund_chart(s, ccy), use_container_width=True, key=f"fund_chart_{symbol}")
+    if "yfinance" in res["src"]:
+        st.caption(f"⚠️ 此標的的財報來自 yfinance，只有最近 {s['n']} 季（Yahoo 的限制）；"
+                   "SEC EDGAR 沒有收錄（外國發行人／ETF）。")
+    elif s["n"] < 20:
+        st.caption(f"SEC 資料只有 {s['n']} 季（公司上市或申報歷史較短）。")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -3228,6 +3504,7 @@ with st.sidebar:
     show_vwap = st.checkbox("主力成本線（VWAP）",  value=True, key="ov_vwap")
     show_vol  = st.checkbox("成交量副圖",          value=True, key="ov_vol")
     show_srp  = st.checkbox("支撐/阻力面板（含樞軸點）", value=True, key="ov_srp")
+    show_fund = st.checkbox("基本面：近 20 季營收／營業利潤（MACD 圖下方）", value=True, key="ov_fund")
 
     st.markdown("**🎯 斐波那契買點掃描**")
     zz_rev = st.slider("ZigZag 反轉門檻（×日線ATR）", 1.5, 4.0, 2.5, 0.5, key="zz_rev",
@@ -3265,6 +3542,9 @@ with st.sidebar:
             _n_shared = len(_store["data"])
             _store["data"].clear()
             _store["errors"].clear()
+        _fs = _fund_store()
+        with _fs["lock"]:
+            _fs["data"].clear()
         st.success(f"✅ 已清除 {len(keys_to_del) + _n_shared} 個快取，正在重新載入...")
         st.rerun()
     st.caption(f"更新：{datetime.now().strftime('%H:%M:%S')}")
@@ -3335,6 +3615,10 @@ for _s in symbols:
     _specs.add((_s, TIMEFRAME_MAP["1h"]["period"], "1h"))
 with st.spinner(f"並行載入 {len(symbols)} 檔數據..."):
     prefetch_all(_specs)
+    if show_fund:      # 財報：SEC 限流約 10 req/s，4 條並行足夠；之後 6 小時內命中快取
+        _fstore = _fund_store()
+        with ThreadPoolExecutor(max_workers=4) as _ex:
+            list(_ex.map(lambda _s: fetch_fundamentals(_s, _fstore), symbols))
 
 for symbol in symbols:
     st.markdown(f"## 🔷 {symbol}")
@@ -3621,6 +3905,11 @@ for symbol in symbols:
                                 interval=tf_cfg["interval"], overlays=overlays,
                                 show_volume=show_vol, rvol=_rv)
         st.plotly_chart(fig, use_container_width=True, key=f"macd_chart_{symbol}")
+
+    # ── v3.2 基本面：近 20 季營收／營業利潤（MACD 圖表正下方）──────────
+    if show_fund:
+        with st.expander(f"🏢 {symbol} 基本面：營收與營業利潤（近 20 季）", expanded=True):
+            render_fundamentals(symbol, fetch_fundamentals(symbol))
 
     # ── Telegram 信號 ─────────────────────────────────────────
     if chain_tfs:
