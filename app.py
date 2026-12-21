@@ -1656,7 +1656,7 @@ def analyze_cascade(symbol, chain, now_ny=None):
             continue
         df = fetch_data(symbol, cfg["period"], cfg["interval"])
         df = drop_forming_bar(df, cfg["interval"])
-        if df.empty or len(df) < 30:
+        if df.empty or len(df) < 3:       # 少於 3 根連 D+1 外推都做不了才略過；新上市標的有多少用多少
             results.append({"tf":tf, "valid":False})
             continue
         intraday = cfg["interval"] in INTRADAY_IVS
@@ -1723,7 +1723,7 @@ def analyze_cascade(symbol, chain, now_ny=None):
         fib    = calc_fib_levels(fib_df)
 
         results.append({
-            "tf":tf, "valid":True,
+            "tf":tf, "valid":True, "n_bars":len(df),
             "hist":hv, "macd":mv, "status":sv,
             "hist_prev": hist.iloc[-2] if len(hist) > 1 else hv,
             "hist_c":hc, "hist_c_prev":hcp,
@@ -3639,11 +3639,15 @@ for symbol in symbols:
         df_main = drop_forming_bar(df_raw, tf_cfg["interval"])
         live    = live_quote(df_raw, df_main, tf_cfg["interval"])
 
-    if df_main.empty or len(df_main) < 30:
+    # 只有完全沒有數據（或不足 2 根、算不出漲跌）才跳過；其餘有多少顯示多少
+    if df_main.empty or len(df_main) < 2:
         _err = _data_store()["errors"].get((symbol, tf_cfg["period"], tf_cfg["interval"]))
-        st.warning(f"⚠️ {symbol} 數據不足，跳過" + (f"（{_err}）" if _err else ""))
+        st.warning(f"⚠️ {symbol} 沒有可用的 {main_tf} 數據，跳過" + (f"（{_err}）" if _err else ""))
         st.markdown("---")
         continue
+    if len(df_main) < 30:
+        st.caption(f"⚠️ {symbol} 的 {main_tf} 只有 {len(df_main)} 根 K 線（新上市或資料源僅提供這些）："
+                   "MACD 尚未穩定，支撐/阻力、斐波那契、買點掃描等需要較長歷史的指標會自動省略，其餘僅供參考。")
 
     main_forming = bar_forming(df_main.index[-1], tf_cfg["interval"])
     df_t, macd_s, sig_s, hist_s = build_macd_table(df_main, n=10, forming=main_forming)
@@ -3848,7 +3852,7 @@ for symbol in symbols:
                 with cols_c[idx]:
                     st.markdown(f"""<div class="metric-card" style="{border}">
                         <div style="display:flex;justify-content:space-between;align-items:center;">
-                            <div class="label">{r['tf'].upper()}</div>
+                            <div class="label">{r['tf'].upper()}{f" ⚠️僅{r['n_bars']}根" if r.get('n_bars', 99) < 30 else ""}</div>
                             <div style="font-size:10px;background:#e8e3da;color:#555;
                                         padding:1px 7px;border-radius:3px;font-weight:700;
                                         font-family:'IBM Plex Mono',monospace;">
