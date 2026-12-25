@@ -1645,6 +1645,128 @@ def render_fundamentals(symbol, fd):
 
 
 # ══════════════════════════════════════════════════════════════
+# v3.3 機構持股：前 20 大機構及最近一季增減（顯示在基本面圖表下方）
+#   資料源：yfinance institutional_holders（13F 申報）。Yahoo 常只提供前 10 名，
+#   所以「有多少顯示多少」；季度增減＝持股量 − 持股量/(1+pctChange)。
+# ══════════════════════════════════════════════════════════════
+def fetch_institutions(symbol, store=None, top_n=20):
+    """執行緒安全；成功快取 6 小時，失敗 10 分鐘後重試並保留舊資料。"""
+    store = store or _fund_store()
+    key, now = ("inst", symbol), time.time()
+    with store["lock"]:
+        ent = store["data"].get(key)
+    if ent and now - ent["ts"] < _FUND_TTL:
+        return ent
+    res, err = None, None
+    try:
+        raw = yf.Ticker(symbol).institutional_holders
+        if raw is not None and not raw.empty and "Shares" in raw.columns:
+            d = raw.copy()
+            d["Shares"] = pd.to_numeric(d["Shares"], errors="coerce")
+            d = d.dropna(subset=["Shares"]).sort_values("Shares", ascending=False).head(top_n)
+            pct = pd.to_numeric(d["pctHeld"], errors="coerce") if "pctHeld" in d else pd.Series(np.nan, index=d.index)
+            pch = pd.to_numeric(d["pctChange"], errors="coerce") if "pctChange" in d else pd.Series(np.nan, index=d.index)
+            chg = d["Shares"] - d["Shares"] / (1 + pch)      # pctChange=-1（清倉）時分母為 0 → inf → 視為缺值
+            chg = chg.where(np.isfinite(chg))
+            dates = pd.to_datetime(d["Date Reported"], errors="coerce") if "Date Reported" in d else pd.Series(pd.NaT, index=d.index)
+            res = {"rows": [{"name": str(h), "shares": float(sh), "pct": (None if pd.isna(p) else float(p)),
+                             "chg": (None if pd.isna(c) else float(c))}
+                            for h, sh, p, c in zip(d["Holder"], d["Shares"], pct, chg)],
+                   "asof": (dates.max().strftime("%Y-%m-%d") if dates.notna().any() else None)}
+    except Exception as e:
+        err = f"yfinance {type(e).__name__}: {str(e)[:60]}"
+    if res is None and ent and ent.get("res"):
+        new = {"res": ent["res"], "err": None, "ts": now - _FUND_TTL + 600}
+    else:
+        new = {"res": res, "err": err if res is None else None, "ts": now if res else now - _FUND_TTL + 600}
+    with store["lock"]:
+        store["data"][key] = new
+    return new
+
+
+def _fmt_shares(v, signed=False):
+    if v is None or pd.isna(v):
+        return "—"
+    a = abs(v)
+    sg = ("+" if v >= 0 else "−") if signed else ("−" if v < 0 else "")
+    if a >= 1e9: return f"{sg}{a/1e9:.2f}B"
+    if a >= 1e6: return f"{sg}{a/1e6:.2f}M"
+    if a >= 1e3: return f"{sg}{a/1e3:.0f}K"
+    return f"{sg}{a:.0f}"
+
+
+def render_institutions(symbol, ent):
+    import html as _html
+    res = (ent or {}).get("res")
+    if not res or not res["rows"]:
+        msg = f"{symbol} 沒有機構持股資料（ETF、新上市或資料源未提供）"
+        if ent and ent.get("err"):
+            msg += f"｜{ent['err']}"
+        st.info(msg)
+        return
+    rows = res["rows"]
+    n = len(rows)
+    tot = sum(r["shares"] for r in rows)
+    pcts = [r["pct"] for r in rows if r["pct"] is not None]
+    tot_pct = sum(pcts) * 100 if len(pcts) == n else None
+    chgs = [r["chg"] for r in rows if r["chg"] is not None]
+    net = sum(chgs) if chgs else None
+    net_cls = "" if net is None else ("pos" if net >= 0 else "neg")
+
+    st.markdown(f"##### 🏦 {symbol} 機構持股：前 {n} 大機構與最近一季增減")
+    cards = [(f"這 {n} 家合計持股", _fmt_shares(tot), "", "股"),
+             ("佔流通股比例", "—" if tot_pct is None else f"{tot_pct:.2f}%", "", "其餘持有人 " + ("—" if tot_pct is None else f"{100 - tot_pct:.2f}%")),
+             ("最近一季淨增減", _fmt_shares(net, signed=True), net_cls,
+              "有增減資料的 %d 家合計" % len(chgs) if len(chgs) < n else "股")]
+    for col, (lab, val, vcls, sub) in zip(st.columns(3), cards):
+        col.markdown(f'<div class="metric-card"><div class="label">{lab}</div>'
+                     f'<div class="value {vcls}" style="font-size:20px">{val}</div>'
+                     f'<div class="sub">{sub}</div></div>', unsafe_allow_html=True)
+
+    if tot_pct is not None:
+        st.markdown(
+            f'<div style="margin:10px 0 4px;font-size:12px;color:#777">佔全部流通股</div>'
+            f'<div style="display:flex;height:22px;border-radius:5px;overflow:hidden;background:#e8e3da;font-size:11px;'
+            f'font-family:IBM Plex Mono,monospace;line-height:22px">'
+            f'<div style="width:{min(tot_pct, 100):.2f}%;background:#1b3a5c;color:#fff;padding-left:8px;white-space:nowrap">'
+            f'這 {n} 家 {tot_pct:.2f}%</div>'
+            f'<div style="flex:1;text-align:right;padding-right:8px;color:#555">其他 {max(100 - tot_pct, 0):.2f}%</div></div>',
+            unsafe_allow_html=True)
+
+    mx = max(r["shares"] for r in rows) or 1
+    th = "padding:5px 8px;font-size:11px;color:#999;font-weight:600;text-align:%s;border-bottom:2px solid #c9a24b"
+    body = ""
+    for i, r in enumerate(rows, 1):
+        bg = "#fff8f0" if i % 2 else "#f1ebe0"
+        if r["chg"] is None:
+            chg_html = '<span style="color:#999">—</span>'
+        else:
+            pos = r["chg"] >= 0
+            chg_html = (f'<span style="background:{"#dff0e5" if pos else "#f6dcd8"};color:{"#2f7a4d" if pos else "#b03a2e"};'
+                        f'padding:2px 8px;border-radius:5px;font-weight:700">{_fmt_shares(r["chg"], signed=True)}</span>')
+        pct_txt = "—" if r["pct"] is None else "%.2f%%" % (r["pct"] * 100)
+        body += (f'<tr style="background:{bg}">'
+                 f'<td style="padding:5px 8px;color:#c9a24b;font-weight:700">{i}</td>'
+                 f'<td style="padding:5px 8px;font-weight:600">{_html.escape(r["name"])}</td>'
+                 f'<td style="padding:5px 8px;text-align:right;font-weight:600">{_fmt_shares(r["shares"])}</td>'
+                 f'<td style="padding:5px 8px;width:22%"><div style="background:#ddd6c8;border-radius:4px;height:9px">'
+                 f'<div style="width:{r["shares"]/mx*100:.1f}%;background:#1b3a5c;height:9px;border-radius:4px"></div></div></td>'
+                 f'<td style="padding:5px 8px;text-align:right">{pct_txt}</td>'
+                 f'<td style="padding:5px 8px;text-align:right">{chg_html}</td></tr>')
+    st.markdown(
+        '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-family:IBM Plex Mono,monospace;'
+        'font-size:13px;color:#2c2c2c"><thead><tr>'
+        f'<th style="{th % "left"}">#</th><th style="{th % "left"}">機構</th>'
+        f'<th style="{th % "right"}">持股</th><th style="{th % "left"}"></th>'
+        f'<th style="{th % "right"}">佔流通股</th><th style="{th % "right"}">近一季增減</th>'
+        f'</tr></thead><tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
+    cap = f"資料來源：Yahoo Finance（13F 申報{'，截至 ' + res['asof'] if res.get('asof') else ''}）"
+    if n < 20:
+        cap += f"｜Yahoo 只提供前 {n} 名，有多少顯示多少"
+    st.caption(cap + "｜近一季增減由 Yahoo 的持股變動百分比換算，僅供參考")
+
+
+# ══════════════════════════════════════════════════════════════
 # 瀑布傳導分析
 # ══════════════════════════════════════════════════════════════
 def analyze_cascade(symbol, chain, now_ny=None):
@@ -3516,6 +3638,7 @@ with st.sidebar:
     show_vol  = st.checkbox("成交量副圖",          value=True, key="ov_vol")
     show_srp  = st.checkbox("支撐/阻力面板（含樞軸點）", value=True, key="ov_srp")
     show_fund = st.checkbox("基本面：近 20 季營收／營業利潤（MACD 圖下方）", value=True, key="ov_fund")
+    show_inst = st.checkbox("機構持股：前 20 大機構與季度增減（基本面圖下方）", value=True, key="ov_inst")
 
     st.markdown("**🎯 斐波那契買點掃描**")
     zz_rev = st.slider("ZigZag 反轉門檻（×日線ATR）", 1.5, 4.0, 2.5, 0.5, key="zz_rev",
@@ -3630,6 +3753,10 @@ with st.spinner(f"並行載入 {len(symbols)} 檔數據..."):
         _fstore = _fund_store()
         with ThreadPoolExecutor(max_workers=4) as _ex:
             list(_ex.map(lambda _s: fetch_fundamentals(_s, _fstore), symbols))
+    if show_inst:
+        _fstore = _fund_store()
+        with ThreadPoolExecutor(max_workers=4) as _ex:
+            list(_ex.map(lambda _s: fetch_institutions(_s, _fstore), symbols))
 
 for symbol in symbols:
     st.markdown(f"## 🔷 {symbol}")
@@ -3922,9 +4049,13 @@ for symbol in symbols:
         st.plotly_chart(fig, use_container_width=True, key=f"macd_chart_{symbol}")
 
     # ── v3.2 基本面：近 20 季營收／營業利潤（MACD 圖表正下方）──────────
-    if show_fund:
-        with st.expander(f"🏢 {symbol} 基本面：營收與營業利潤（近 20 季）", expanded=True):
-            render_fundamentals(symbol, fetch_fundamentals(symbol))
+    if show_fund or show_inst:
+        _ftitle = ("基本面：營收與營業利潤（近 20 季）" + ("＋機構持股" if show_inst else "")) if show_fund else "機構持股"
+        with st.expander(f"🏢 {symbol} {_ftitle}", expanded=True):
+            if show_fund:
+                render_fundamentals(symbol, fetch_fundamentals(symbol))
+            if show_inst:      # 緊接在營收／營業利潤圖表下方
+                render_institutions(symbol, fetch_institutions(symbol))
 
     # ── Telegram 信號 ─────────────────────────────────────────
     if chain_tfs:
