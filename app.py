@@ -1074,6 +1074,197 @@ def setup_card_html(symbol, s):
             f'<div class="sub" style="line-height:1.85;font-family:\'IBM Plex Mono\',monospace">'
             + "<br>".join(L) + '</div></div>')
 
+# ══════════════════════════════════════════════════════════════
+# v3.4 斐波那契圖解：把買點掃描的數字畫成「位置條 + 價格階梯圖」（顯示在瀑布傳導鏈上方）
+# ══════════════════════════════════════════════════════════════
+_FIB_ZONES = [   # (起, 終, 底色, 區名)
+    (0.0,   0.382, "#e8e3da", "偏淺"),
+    (0.382, 0.5,   "#cfe5d6", "回調區"),
+    (0.5,   0.618, "#e9c46a", "黃金區"),
+    (0.618, 0.786, "#f0b27a", "深回調"),
+    (0.786, 1.0,   "#e6a6a0", "過深"),
+]
+
+def fib_zone_text(s):
+    """一句白話：現價在回調的哪個位置、該怎麼理解。"""
+    ret = s.get("ret")
+    if ret is None:
+        return ""
+    if s.get("broken"):
+        return "已跌破 A 點，這個波段失效，下方的斐波那契位置不再適用，等新波段形成。"
+    if ret < 0:
+        return "價格已高於波段高點 B，追高風險大，等回測 B 附近再看。"
+    if ret < 0.382:
+        return "回調偏淺，還沒到 38.2% 的買點區。"
+    if ret <= 0.5:
+        return "已進入回調區（38.2%–50%），留意 4H 是否出現轉強確認。"
+    if ret <= 0.618:
+        return "已進入黃金回調區（50%–61.8%），是最常見的買點區，等 4H 確認。"
+    if ret <= 0.786:
+        return "在深回調區（61.8%–78.6%），波段偏弱，需 4H 四項全過才算確認。"
+    return "回調過深（超過 78.6%），波段偏弱，不追。"
+
+def fib_strip_html(s):
+    """橫條：左＝波段高點 B（0%），右＝起漲點 A（100%）；▼ 標出現價回調了多少。"""
+    ret = float(s["ret"])
+    p = min(max(ret, 0.0), 1.0) * 100
+    p = min(max(p, 0.8), 99.2)                  # ▼ 不要貼到條外
+    lab_x = min(max(p, 9), 91)
+    if ret < 0:
+        tag = f"現價高於 B（{ret*100:+.1f}%）"
+    elif ret > 1:
+        tag = f"現價低於 A（回撤 {ret*100:.0f}%）"
+    else:
+        tag = f"現價 {s['px']:.2f}｜已回調 {ret*100:.1f}%"
+    segs = "".join(
+        f'<div style="width:{(e - b0) * 100:.2f}%;background:{c};text-align:center;font-size:11px;'
+        f'line-height:24px;color:#4a4a4a;white-space:nowrap;overflow:hidden">{n}</div>'
+        for b0, e, c, n in _FIB_ZONES)
+    lv = s.get("levels") or {}
+    ticks = ""
+    for r, name in [(0.0, "0%"), (0.382, "38.2%"), (0.5, "50%"), (0.618, "61.8%"), (0.786, "78.6%"), (1.0, "100%")]:
+        price = s["B"]["price"] if r == 0 else (s["A"]["price"] if r == 1 else lv.get(r))
+        ptxt = "" if price is None else f"<br><span style='color:#999'>{price:.2f}</span>"
+        shift, al = ("0", "left") if r == 0 else (("-100%", "right") if r == 1 else ("-50%", "center"))
+        ticks += (f'<div style="position:absolute;left:{r*100:.1f}%;transform:translateX({shift});text-align:{al};'
+                  f'font-size:11px;line-height:1.35;color:#555;top:0">{name}{ptxt}</div>')
+    return (
+        '<div style="font-family:IBM Plex Mono,monospace;margin:6px 0 2px">'
+        '<div style="display:flex;justify-content:space-between;font-size:11px;color:#888;margin-bottom:2px">'
+        '<span>← 波段高點 B（剛起跌）</span><span>起漲點 A（跌破＝失效）→</span></div>'
+        '<div style="position:relative;padding-top:24px">'
+        f'<div style="position:absolute;top:0;left:{lab_x:.1f}%;transform:translateX(-50%);white-space:nowrap;'
+        'font-size:12px;font-weight:700;color:#b35a00;background:#fff3e0;border:1px solid #e0a35a;'
+        f'border-radius:5px;padding:1px 8px">{tag}</div>'
+        f'<div style="position:absolute;top:15px;left:{p:.1f}%;transform:translateX(-50%);color:#b35a00;'
+        'font-size:13px;line-height:10px">▼</div>'
+        f'<div style="display:flex;border-radius:5px;overflow:hidden;border:1px solid #d4cfc6">{segs}</div>'
+        f'<div style="position:relative;height:36px;margin-top:3px">{ticks}</div></div></div>')
+
+def build_fib_chart(symbol, s):
+    """日線 K 線 + 斐波那契階梯（色帶＝回調區）+ A/B 點 + 現價 + 進場／止損／目標。"""
+    dfd = drop_forming_bar(fetch_data(symbol, "1y", "1d"), "1d")
+    if dfd is None or dfd.empty:
+        return None
+    a, b = float(s["A"]["price"]), float(s["B"]["price"])
+    rng = b - a
+    lv, ext, plan = s["levels"], s.get("ext") or {}, s.get("plan")
+    dates = list(dfd.index.strftime("%Y-%m-%d"))
+    pos = dates.index(s["A"]["date"]) if s["A"]["date"] in dates else max(len(dfd) - 60, 8)
+    d = dfd.iloc[max(pos - 8, 0):]
+    x = list(d.index.strftime("%Y-%m-%d"))
+    px = float(s["px"])
+
+    fig = go.Figure()
+    # 回調色帶（先畫，墊在 K 線底下）
+    for r0, r1, col, alpha in [(0.382, 0.5, "61,139,94", 0.12), (0.5, 0.618, "233,196,106", 0.42),
+                               (0.618, 0.786, "224,130,100", 0.20)]:
+        fig.add_hrect(y0=lv[r1], y1=lv[r0], fillcolor=f"rgba({col},{alpha})", line_width=0, layer="below")
+    fig.add_trace(go.Candlestick(x=x, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"],
+                                 increasing_line_color="#3d8b5e", decreasing_line_color="#c0392b",
+                                 showlegend=False, name=symbol))
+
+    shown = []        # (價格, 標籤, 線色, 線型, 線寬)
+    shown.append((b, "0%  波段高點 B", "#1b3a5c", "solid", 1.4))
+    for r in (0.236, 0.382, 0.5, 0.618, 0.786):
+        key = r in (0.382, 0.5, 0.618, 0.786)
+        shown.append((lv[r], f"{r*100:.1f}%" + ("  黃金" if r in (0.5, 0.618) else ""),
+                      "#7a8ca5" if key else "#b9c2cf", "solid" if key else "dot", 1.1 if key else 0.8))
+    shown.append((a, "100%  起漲點 A（跌破失效）", "#c0392b", "solid", 1.4))
+    if 1.272 in ext:
+        shown.append((ext[1.272], "127.2%  延伸目標", "#3d8b5e", "dot", 1.1))
+
+    def tag(price):
+        for i, (p, lab, c, ds, w) in enumerate(shown):
+            if abs(p - price) / max(abs(price), 1e-9) < 0.002:
+                return i
+        return None
+
+    tags = {}
+    if plan:
+        for k, nm in (("t1", "T1"), ("t2", "T2")):
+            t = plan.get(k)
+            if t:
+                i = tag(t)
+                if i is None:
+                    shown.append((t, f"{nm} 目標", "#3d8b5e", "dot", 1.1))
+                else:
+                    tags.setdefault(i, []).append(nm)
+    for i, (p, lab, c, ds, w) in enumerate(shown):
+        fig.add_hline(y=p, line=dict(color=c, width=w, dash=ds), layer="below")
+        extra = ("（" + "、".join(tags[i]) + "）") if i in tags else ""
+        fig.add_annotation(xref="paper", x=1.005, y=p, yref="y", xanchor="left", yanchor="middle",
+                           showarrow=False, text=f"{lab}{extra}  {p:.2f}", font=dict(size=10, color=c))
+
+    # A→B 波段、A/B 標記
+    xa = s["A"]["date"] if s["A"]["date"] in x else None
+    xb = s["B"]["date"] if s["B"]["date"] in x else None
+    if xa and xb:
+        fig.add_trace(go.Scatter(x=[xa, xb], y=[a, b], mode="lines", showlegend=False, hoverinfo="skip",
+                                 line=dict(color="#1b3a5c", width=1.6, dash="dash")))
+        fig.add_trace(go.Scatter(x=[xa, xb], y=[a, b], mode="markers+text", showlegend=False, hoverinfo="skip",
+                                 text=["A 起漲", "B 波段高"], textposition=["bottom center", "top center"],
+                                 textfont=dict(size=11, color="#1b3a5c"),
+                                 marker=dict(size=10, color="#1b3a5c", symbol=["triangle-up", "triangle-down"])))
+
+    # 現價
+    same_entry = bool(plan) and abs(plan["entry"] - px) / px < 0.002
+    fig.add_hline(y=px, line=dict(color="#e07b00", width=1.2, dash="dash"), layer="above")
+    fig.add_annotation(xref="paper", x=0.005, y=px, yref="y", xanchor="left", yanchor="bottom", showarrow=False,
+                       text=f"現價 {px:.2f}｜回調 {s['ret']*100:.1f}%" + ("（計畫進場價）" if same_entry else ""),
+                       font=dict(size=11, color="#b35a00"), bgcolor="rgba(255,243,224,0.9)",
+                       bordercolor="#e0a35a", borderwidth=1, borderpad=2)
+    fig.add_trace(go.Scatter(x=[x[-1]], y=[px], mode="markers", showlegend=False, hoverinfo="skip",
+                             marker=dict(size=11, color="#e07b00", symbol="diamond", line=dict(color="#fff", width=1))))
+    # 計畫：進場（與現價不同才畫）／止損
+    if plan:
+        if not same_entry:
+            fig.add_hline(y=plan["entry"], line=dict(color="#1b7fd9", width=1.2, dash="dash"))
+            fig.add_annotation(xref="paper", x=0.005, y=plan["entry"], yref="y", xanchor="left", yanchor="bottom",
+                               showarrow=False, text=f"預計進場 {plan['entry']:.2f}", font=dict(size=11, color="#1b7fd9"),
+                               bgcolor="rgba(255,255,255,0.85)", borderpad=2)
+        fig.add_hline(y=plan["stop"], line=dict(color="#c0392b", width=1.2, dash="dash"))
+        fig.add_annotation(xref="paper", x=0.005, y=plan["stop"], yref="y", xanchor="left", yanchor="top",
+                           showarrow=False, text=f"止損 {plan['stop']:.2f}", font=dict(size=11, color="#c0392b"),
+                           bgcolor="rgba(255,255,255,0.85)", borderpad=2)
+
+    ys = [float(d["Low"].min()), float(d["High"].max()), a, b, px]
+    if 1.272 in ext: ys.append(ext[1.272])
+    if plan: ys += [plan["stop"], plan["entry"]] + [plan[k] for k in ("t1", "t2") if plan.get(k)]
+    lo, hi = min(ys), max(ys)
+    pad = (hi - lo) * 0.05
+    fig.update_layout(
+        paper_bgcolor="#fff8f0", plot_bgcolor="#fff8f0", height=420,
+        font=dict(family="IBM Plex Mono, Noto Sans TC", color="#2c2c2c", size=11),
+        margin=dict(l=10, r=200, t=10, b=10), xaxis_rangeslider_visible=False,
+        xaxis=dict(type="category", nticks=8, tickangle=0, gridcolor="#e8e3da"),
+        yaxis=dict(range=[lo - pad, hi + pad], gridcolor="#eee8dc", side="left"))
+    return fig
+
+def render_fib_visual(symbol, s):
+    if not s or not s.get("A") or not s.get("levels") or s.get("ret") is None:
+        st.caption(f"📐 {symbol} 斐波那契圖解：{(s or {}).get('status', '—')}（目前沒有有效的上升波段可畫）")
+        return
+    with st.expander(f"📐 {symbol} 斐波那契圖解：現價在回調的哪個位置", expanded=True):
+        st.markdown(fib_strip_html(s), unsafe_allow_html=True)
+        try:
+            fig = build_fib_chart(symbol, s)
+        except Exception as e:
+            fig = None
+            st.caption(f"圖表繪製失敗：{type(e).__name__}: {str(e)[:80]}")
+        if fig is not None:
+            st.plotly_chart(fig, use_container_width=True, key=f"fib_chart_{symbol}")
+        L = [f"**怎麼看**：{fib_zone_text(s)}"]
+        p = s.get("plan")
+        if p and p.get("entry") and p.get("stop"):
+            risk = (p["entry"] - p["stop"]) / p["entry"] * 100
+            t1 = f"｜T1 {p['t1']:.2f}（{(p['t1'] / p['entry'] - 1) * 100:+.1f}%）" if p.get("t1") else ""
+            rr = f"｜R:R {p['rr1']:.2f}" if p.get("rr1") is not None else ""
+            L.append(f"**計畫**（{p['kind']}）：進場 {p['entry']:.2f}｜止損 {p['stop']:.2f}（約 -{risk:.1f}%）{t1}{rr}")
+        st.markdown("  \n".join(L))
+        st.caption("色帶：金色＝黃金回調區 50%–61.8%、綠＝38.2%–50%、橘＝深回調 61.8%–78.6%｜"
+                   "橫線＝斐波那契回撤位｜橘色虛線＝現價｜紅色虛線＝止損｜A→B 為判定的上升波段")
+
 def setup_tg_lines(s):
     if not s or s["prio"] == 11 and not s.get("A"):
         return []
@@ -3641,6 +3832,7 @@ with st.sidebar:
     show_inst = st.checkbox("機構持股：前 20 大機構與季度增減（基本面圖下方）", value=True, key="ov_inst")
 
     st.markdown("**🎯 斐波那契買點掃描**")
+    show_fibviz = st.checkbox("斐波那契圖解（瀑布傳導鏈上方）", value=True, key="ov_fibviz")
     zz_rev = st.slider("ZigZag 反轉門檻（×日線ATR）", 1.5, 4.0, 2.5, 0.5, key="zz_rev",
                        help="價格自極值反向走超過 N×ATR 才確認一個擺動點；越大越只看大波段。")
     zz_leg = st.slider("最小主要波段（×日線ATR）", 2.0, 8.0, 4.0, 0.5, key="zz_leg",
@@ -3880,6 +4072,8 @@ for symbol in symbols:
                  "notes": [f"{type(_e).__name__}: {_e}"]}
     setup_results[symbol] = setup
     st.markdown(setup_card_html(symbol, setup), unsafe_allow_html=True)
+    if show_fibviz:        # v3.4：圖解放在瀑布動能傳導鏈正上方
+        render_fib_visual(symbol, setup)
 
     st.markdown("<br>", unsafe_allow_html=True)
 
