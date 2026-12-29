@@ -758,14 +758,29 @@ def _rr(entry, stop, tgt):
 SETUP_PRIO = {"✅": 1, "🚀": 2, "🟡": 3, "👀": 4, "🎯": 5, "⏳回": 6, "⏳等": 7,
               "⚠️": 8, "⛔": 9, "❌": 10, "—": 11}
 
-def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
+def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0, loose=False):
     """
     斐波那契買點掃描（週線定方向｜日線找位置｜4H 確認）。
     回傳 dict：status / prio / grade / weekly / A / B / levels / zone / checks / plan / breakout …
+
+    loose=False（預設）＝原規則，行為完全不變。
+    loose=True（寬鬆模式，只放寬第三步「4H 確認」，週線／日線規則不變）：
+      ① 第③項由「收盤站上 4H EMA20」改為「站上 4H EMA8」（EMA20≈10 個交易日，剛轉折時幾乎不可能站上）
+      ② 深回調區（61.8%～78.6%）由「4/4」改為「轉強 K 線＋前期支撐＋另一項」（至少 3/4 且含這兩項）
+      ③ 確認有效期放寬到最近 3 根 4H：只要其中一根達標、且現價仍在該根低點之上
     """
     out = {"status": "— 資料不足", "prio": 11, "grade": None, "weekly": None,
            "A": None, "B": None, "levels": None, "checks": None, "plan": None,
-           "breakout": None, "notes": []}
+           "breakout": None, "notes": [], "loose": bool(loose)}
+
+    def _confirmed(chk, deep):
+        """4H 是否達「入場確認」：轉強 K 線必須成立；主區 ≥3/4；深區嚴格版 4/4，寬鬆版＝≥3/4 且含前期支撐。"""
+        if not chk["candle"]["ok"]:
+            return False
+        n = sum(1 for v in chk.values() if v["ok"])
+        if deep:
+            return (n >= 3 and chk["support"]["ok"]) if loose else n == 4
+        return n >= 3
     if dfd is None or len(dfd) < 60:
         return out
 
@@ -827,25 +842,8 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
 
     # ── 規則 C：4H 確認（4 項）─────────────────────────────
     checks = None
+    trig_age = 1                                    # 確認訊號出現在幾根 4H 前（1＝最新一根）
     if has4:
-        last, prev = df4.iloc[-1], df4.iloc[-2]
-        rng4 = float(last["High"] - last["Low"])
-        body_up = last["Close"] > last["Open"]
-        lw = float(min(last["Open"], last["Close"]) - last["Low"])
-        brk   = last["Close"] > prev["High"]
-        engulf = (prev["Close"] < prev["Open"] and last["Close"] > prev["Open"]
-                  and last["Open"] <= prev["Close"])
-        hammer = rng4 > 0 and lw >= 0.5 * rng4 and last["Close"] >= last["Low"] + 0.6 * rng4
-        candle = bool(body_up and (brk or engulf or hammer))
-        c_txt = ("收陽並突破前根高點" if (body_up and brk) else
-                 "陽包陰" if (body_up and engulf) else
-                 "長下影錘子線" if (body_up and hammer) else "未出現轉強 K 線")
-        blk = (df4.index.hour * 60 + df4.index.minute) >= 13*60 + 30
-        same = df4["Volume"][blk == blk[-1]].iloc[:-1].tail(10).mean()
-        vr = float(last["Volume"] / same) if same and same > 0 else None
-        vol_ok = bool(body_up and vr is not None and vr >= 1.2)
-        ema4 = df4["Close"].ewm(span=20, adjust=False).mean().iloc[-1]
-        ema_ok = bool(last["Close"] > ema4)
         zlo, zhi = levels[0.786] - 0.5 * atr_d, levels[0.382] + 0.5 * atr_d
         sr = [l for l in calc_sr_levels(dfd) if l["kind"] == "支撐"]
         hold = [l for l in sr if zlo <= l["price"] <= zhi and pb_low >= l["price"] - 0.5 * atr_d
@@ -853,16 +851,53 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
         sup_ok = bool(hold)
         s_txt = (f"日線支撐 {hold[0]['price']:.2f}（觸及 {hold[0]['touches']} 次）守住"
                  if hold else "回調區內無已守住的前期支撐")
-        checks = {
-            "candle":  {"ok": candle,  "text": c_txt},
-            "volume":  {"ok": vol_ok,  "text": (f"同類 4H 均量 {vr:.2f}×" if vr is not None else "量能資料不足")
-                                                + ("（收陽放量）" if vol_ok else "（未達 1.2× 或非陽線）")},
-            "ema20":   {"ok": ema_ok,  "text": f"4H 收 {last['Close']:.2f} {'>' if ema_ok else '≤'} EMA20 {ema4:.2f}"},
-            "support": {"ok": sup_ok,  "text": s_txt},
-        }
+        ema_n   = 8 if loose else 20
+        ema_key = "ema8" if loose else "ema20"
+
+        def eval4(sub):
+            """以 sub 的最後一根當「觸發根」計算 4 項確認（sub＝df4 截到該根為止）。"""
+            last, prev = sub.iloc[-1], sub.iloc[-2]
+            rng4 = float(last["High"] - last["Low"])
+            body_up = last["Close"] > last["Open"]
+            lw = float(min(last["Open"], last["Close"]) - last["Low"])
+            brk   = last["Close"] > prev["High"]
+            engulf = (prev["Close"] < prev["Open"] and last["Close"] > prev["Open"]
+                      and last["Open"] <= prev["Close"])
+            hammer = rng4 > 0 and lw >= 0.5 * rng4 and last["Close"] >= last["Low"] + 0.6 * rng4
+            candle = bool(body_up and (brk or engulf or hammer))
+            c_txt = ("收陽並突破前根高點" if (body_up and brk) else
+                     "陽包陰" if (body_up and engulf) else
+                     "長下影錘子線" if (body_up and hammer) else "未出現轉強 K 線")
+            blk = (sub.index.hour * 60 + sub.index.minute) >= 13*60 + 30
+            same = sub["Volume"][blk == blk[-1]].iloc[:-1].tail(10).mean()
+            vr = float(last["Volume"] / same) if same and same > 0 else None
+            vol_ok = bool(body_up and vr is not None and vr >= 1.2)
+            ema4 = sub["Close"].ewm(span=ema_n, adjust=False).mean().iloc[-1]
+            ema_ok = bool(last["Close"] > ema4)
+            return {
+                "candle":  {"ok": candle,  "text": c_txt},
+                "volume":  {"ok": vol_ok,  "text": (f"同類 4H 均量 {vr:.2f}×" if vr is not None else "量能資料不足")
+                                                    + ("（收陽放量）" if vol_ok else "（未達 1.2× 或非陽線）")},
+                ema_key:   {"ok": ema_ok,  "text": f"4H 收 {last['Close']:.2f} {'>' if ema_ok else '≤'} EMA{ema_n} {ema4:.2f}"},
+                "support": {"ok": sup_ok,  "text": s_txt},
+            }
+
+        checks = eval4(df4)
+        if loose:                                   # ③ 最近 3 根 4H 內有達標即可（現價須守在該根低點之上）
+            deep_now = (0.618 + 0.03) < ret <= (0.786 + 0.03)
+            if not _confirmed(checks, deep_now):
+                for k in (2, 3):
+                    sub = df4.iloc[:len(df4) - k + 1]
+                    if len(sub) < 25:
+                        break
+                    c_k = eval4(sub)
+                    if _confirmed(c_k, deep_now) and float(df4["Close"].iloc[-1]) >= float(sub["Low"].iloc[-1]):
+                        checks, trig_age = c_k, k
+                        break
         out["checks"] = checks
         out["n_ok"] = sum(1 for v in checks.values() if v["ok"])
-        out["bar4_time"] = df4.index[-1].strftime("%m-%d %H:%M")
+        out["bar4_time"] = df4.index[-trig_age].strftime("%m-%d %H:%M")
+        out["confirm_age"] = trig_age
     eps = 0.03
     n_ok = out.get("n_ok", 0)
 
@@ -942,16 +977,24 @@ def calc_fib_setup(dfw, dfd, df4, reversal_atr=2.5, min_leg_atr=4.0):
         out["plan"]["kind"] = pending
         return done("👀 到位待確認（缺 4H 資料）", 4, notes=out["notes"])
     need_all = in_deep
-    confirmed = checks["candle"]["ok"] and (n_ok == 4 if need_all else n_ok >= 3)
+    confirmed = _confirmed(checks, in_deep)         # 嚴格版＝原規則：candle 必過，深區 4/4、主區 ≥3/4
     missing = [k for k, v in checks.items() if not v["ok"]]
-    name = {"candle": "轉強K線", "volume": "放量", "ema20": "站上EMA20", "support": "前期支撐"}
+    name = {"candle": "轉強K線", "volume": "放量", "ema20": "站上EMA20", "ema8": "站上EMA8",
+            "support": "前期支撐"}
     zone_txt = "深回調區 61.8%～78.6%" if in_deep else "回調區 38.2%～61.8%"
     if confirmed:
         st_txt = "✅ 入場確認" if weekly_ok else "🟡 到位且確認，週線盤整（輕倉）"
-        return done(st_txt, 1 if weekly_ok else 3, notes=out["notes"] + [
+        extra = []
+        if loose:
+            st_txt += "（寬鬆模式）"
+            if trig_age > 1:
+                extra.append(f"寬鬆模式：轉強訊號出自 {trig_age - 1} 根 4H 之前（{out['bar4_time']}），"
+                             "現價仍在該根低點之上，跌破即視為失效")
+        return done(st_txt, 1 if weekly_ok else 3, notes=out["notes"] + extra + [
             f"價格在{zone_txt}，4H 確認 {n_ok}/4"])
     out["plan"]["kind"] = pending
-    return done("👀 到位待確認" + ("（深回調需 4/4）" if need_all else ""), 4, notes=out["notes"] + [
+    deep_hint = ("（深回調需 轉強K線＋前期支撐＋另一項）" if loose else "（深回調需 4/4）") if need_all else ""
+    return done("👀 到位待確認" + deep_hint, 4, notes=out["notes"] + [
         f"價格在{zone_txt}，4H 確認 {n_ok}/4，缺：" + "、".join(name[k] for k in missing)])
 
 def fetch_setup_data(symbol):
@@ -963,9 +1006,9 @@ def fetch_setup_data(symbol):
     dfd.attrs["forming"] = bool(len(dfd)) and is_bar_forming(dfd.index[-1], "1d")
     return dfw, dfd, build_4h(d1h)
 
-def scan_fib_setup(symbol, reversal_atr=2.5, min_leg_atr=4.0):
+def scan_fib_setup(symbol, reversal_atr=2.5, min_leg_atr=4.0, loose=False):
     dfw, dfd, df4 = fetch_setup_data(symbol)
-    return calc_fib_setup(dfw, dfd, df4, reversal_atr, min_leg_atr)
+    return calc_fib_setup(dfw, dfd, df4, reversal_atr, min_leg_atr, loose=loose)
 
 
 # ── v2.14 買點掃描：顯示輔助（純函數）────────────────────────────
@@ -1009,7 +1052,8 @@ def setup_weekly_brief(wk):
 def setup_checks_text(checks):
     if not checks:
         return None
-    name = {"candle": "轉強K線", "volume": "成交量", "ema20": "站上4H EMA20", "support": "前期支撐"}
+    name = {"candle": "轉強K線", "volume": "成交量", "ema20": "站上4H EMA20", "ema8": "站上4H EMA8",
+            "support": "前期支撐"}
     return [(("✓" if v["ok"] else "✗"), name[k], v["text"]) for k, v in checks.items()]
 
 def setup_zone_note(s):
@@ -3833,6 +3877,11 @@ with st.sidebar:
 
     st.markdown("**🎯 斐波那契買點掃描**")
     show_fibviz = st.checkbox("斐波那契圖解（瀑布傳導鏈上方）", value=True, key="ov_fibviz")
+    fib_loose = st.checkbox("寬鬆模式（只放寬第③步 4H 確認）", value=False, key="fib_loose",
+                            help="預設關閉＝原規則。開啟後：①「站上 4H EMA20」改為「站上 4H EMA8」；"
+                                 "②深回調區（61.8%–78.6%）改為「轉強K線＋前期支撐＋另一項」即可，不必 4/4；"
+                                 "③確認訊號最近 3 根 4H 內出現過即有效（現價須守在該根低點之上）。"
+                                 "訊號會變多，假訊號也會變多，週線／日線規則不變。")
     zz_rev = st.slider("ZigZag 反轉門檻（×日線ATR）", 1.5, 4.0, 2.5, 0.5, key="zz_rev",
                        help="價格自極值反向走超過 N×ATR 才確認一個擺動點；越大越只看大波段。")
     zz_leg = st.slider("最小主要波段（×日線ATR）", 2.0, 8.0, 4.0, 0.5, key="zz_leg",
@@ -4065,7 +4114,7 @@ for symbol in symbols:
     # ── v2.14 斐波那契買點掃描：週線定方向 → 日線找位置 → 4H 確認 ──
     try:
         with st.spinner(f"掃描 {symbol} 買點（週線/日線/4H）..."):
-            setup = scan_fib_setup(symbol, reversal_atr=zz_rev, min_leg_atr=zz_leg)
+            setup = scan_fib_setup(symbol, reversal_atr=zz_rev, min_leg_atr=zz_leg, loose=fib_loose)
     except Exception as _e:
         setup = {"status": "— 掃描失敗", "prio": 11, "grade": None, "weekly": None, "A": None,
                  "B": None, "checks": None, "plan": None, "breakout": None,
