@@ -2591,6 +2591,150 @@ def render_table(df_t):
 
 
 # ══════════════════════════════════════════════════════════════
+# v3.5 近 10 根 K 線 MACD 圖解：價格＋成交量＋Histogram（四色動能）＋MACD/Signal＋D+1~D+3 外推
+# ══════════════════════════════════════════════════════════════
+_H_UP_STRONG, _H_UP_WEAK = "#1f9d55", "#9fd8b4"      # Hist>0：增強／減弱
+_H_DN_STRONG, _H_DN_WEAK = "#c0392b", "#f0a8a0"      # Hist<0：加深／收斂
+
+def _hist_color(h, hp):
+    """Hist 四色：正且放大＝深綠、正但縮小＝淺綠、負且加深＝深紅、負但收斂＝淺紅。"""
+    if h >= 0:
+        return _H_UP_STRONG if (hp is None or h >= hp) else _H_UP_WEAK
+    return _H_DN_STRONG if (hp is None or h <= hp) else _H_DN_WEAK
+
+def macd10_legend_html():
+    chip = lambda c, t: (f'<span style="display:inline-block;width:11px;height:11px;background:{c};'
+                         f'border-radius:2px;margin:0 4px -1px 10px"></span>{t}')
+    return ('<div style="font-size:12px;color:#555;margin:2px 0 4px">Histogram 顏色：'
+            + chip(_H_UP_STRONG, "多頭動能增強") + chip(_H_UP_WEAK, "多頭動能減弱")
+            + chip(_H_DN_STRONG, "空頭動能加深") + chip(_H_DN_WEAK, "空頭動能收斂")
+            + '<span style="margin-left:12px;color:#888">▨ 斜線＝D+1~D+3 外推（僅供參考）</span></div>')
+
+def macd10_summary(hist, macd, signal, sts):
+    """用 2～3 句白話說明近 10 根的動能狀態。hist/macd/signal 為完整序列，sts 為近 n 根狀態。"""
+    h, hp = float(hist.iloc[-1]), float(hist.iloc[-2]) if len(hist) > 1 else float(hist.iloc[-1])
+    m, s = float(macd.iloc[-1]), float(signal.iloc[-1])
+    d = hist.diff().dropna()
+    streak = 0
+    if len(d):
+        sign = d.iloc[-1] >= 0
+        for v in d.iloc[::-1]:
+            if (v >= 0) == sign: streak += 1
+            else: break
+    rising = h >= hp
+    if h >= 0:
+        mom = "多頭動能增強" if rising else "多頭動能減弱（上漲力道在縮）"
+    else:
+        mom = "空頭動能收斂（跌勢放緩）" if rising else "空頭動能加深"
+    parts = [f"Hist {h:+.3f}，位於零軸{'上方' if h >= 0 else '下方'}，連續 {streak} 根{'放大' if rising else '縮小'}→ **{mom}**；"
+             f"MACD 在 Signal {'上方' if m >= s else '下方'}，MACD {'高於' if m >= 0 else '低於'}零軸。"]
+    ev = [(len(sts) - 1 - i, x) for i, x in enumerate(sts) if x in ("Histogram翻正", "Histogram翻負", "MACD金叉確認")]
+    if ev:
+        ago, name = ev[-1]
+        parts.append(f"最近一次轉折：{name}（{'本根' if ago == 0 else f'{ago} 根前'}）。")
+    if len(hist) >= 3:
+        d1, d2, d3 = predict_next3(hist)
+        sg = lambda v: "正" if v >= 0 else "負"
+        trend = ("維持為正" if all(v >= 0 for v in (d1, d2, d3)) else
+                 "維持為負" if all(v < 0 for v in (d1, d2, d3)) else
+                 f"由{sg(h)}轉{sg(d3)}")
+        parts.append(f"外推：D+1 {d1:+.3f} → D+2 {d2:+.3f} → D+3 {d3:+.3f}（{trend}；用最近 3 根斜率外推，僅供參考）。")
+    return "".join(parts)
+
+def build_macd10_chart(df, macd, signal, hist, sts, n=10, forming=False, intraday=False):
+    tail = df.tail(n)
+    k = len(tail)
+    fmtx = "%m/%d %H:%M" if intraday else "%m/%d"
+    labels = [t.strftime(fmtx) for t in tail.index]
+    if len(set(labels)) < len(labels):
+        labels = [f"{l} #{i}" for i, l in enumerate(labels)]
+    if forming:
+        labels[-1] += " ⏳"
+    fc = ["D+1", "D+2", "D+3"] if len(hist) >= 3 else []
+    xall = labels + fc
+
+    h_t, m_t, s_t = hist.tail(k), macd.tail(k), signal.tail(k)
+    h_prev = hist.shift(1).tail(k)
+    close, opn, vol = tail["Close"].astype(float), tail["Open"].astype(float), tail["Volume"].astype(float)
+    sts = list(sts)[-k:]
+
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.035,
+                        row_heights=[0.34, 0.16, 0.50])
+    # ① 價格（折線＋漲跌色點）
+    prev_c = close.shift(1)
+    pcol = ["#8a8a8a" if pd.isna(p) else ("#1f9d55" if c >= p else "#c0392b") for c, p in zip(close, prev_c)]
+    fig.add_trace(go.Scatter(x=labels, y=close, mode="lines+markers", showlegend=False,
+                             line=dict(color="#1b3a5c", width=2), marker=dict(size=8, color=pcol, line=dict(color="#fff", width=1)),
+                             hovertemplate="%{x}<br>收盤 %{y:.2f}<extra></extra>"), row=1, col=1)
+    fig.add_annotation(x=labels[-1], y=float(close.iloc[-1]), text=f"{close.iloc[-1]:.2f}", showarrow=False,
+                       yshift=14, font=dict(size=11, color="#1b3a5c"), row=1, col=1)
+    # ② 成交量（漲＝綠、跌＝紅，量縮淡色）
+    vcol = ["rgba(31,157,85,0.55)" if c >= o else "rgba(192,57,43,0.55)" for c, o in zip(close, opn)]
+    fig.add_trace(go.Bar(x=labels, y=vol, marker_color=vcol, showlegend=False,
+                         customdata=[fmt_vol(v) for v in vol],
+                         hovertemplate="%{x}<br>成交量 %{customdata}<extra></extra>"), row=2, col=1)
+    vavg = float(vol.mean())
+    fig.add_hline(y=vavg, line=dict(color="#999", width=1, dash="dot"), row=2, col=1)
+    fig.add_annotation(xref="x2 domain", x=0.0, y=vavg, text="10 根均量", showarrow=False, xanchor="left",
+                       yanchor="bottom", font=dict(size=9, color="#888"), row=2, col=1)
+    # ③ Histogram（四色）＋ MACD / Signal
+    hcols = [_hist_color(float(h), None if pd.isna(p) else float(p)) for h, p in zip(h_t, h_prev)]
+    opac = [1.0] * k
+    if forming:
+        opac[-1] = 0.55
+    fig.add_trace(go.Bar(x=labels, y=h_t, marker=dict(color=hcols, opacity=opac), showlegend=False,
+                         text=[f"{v:+.3f}" for v in h_t], textposition="outside", textfont=dict(size=9),
+                         customdata=sts, cliponaxis=False,
+                         hovertemplate="%{x}<br>Hist %{y:+.3f}<br>%{customdata}<extra></extra>"), row=3, col=1)
+    fig.add_trace(go.Scatter(x=labels, y=m_t, mode="lines+markers", name="MACD",
+                             line=dict(color="#1b7fd9", width=1.8), marker=dict(size=5),
+                             hovertemplate="%{x}<br>MACD %{y:+.3f}<extra></extra>"), row=3, col=1)
+    fig.add_trace(go.Scatter(x=labels, y=s_t, mode="lines+markers", name="Signal",
+                             line=dict(color="#e07b00", width=1.8, dash="dot"), marker=dict(size=5),
+                             hovertemplate="%{x}<br>Signal %{y:+.3f}<extra></extra>"), row=3, col=1)
+    # 轉折標記
+    tag = {"Histogram翻正": ("翻正 ▲", "#1f9d55"), "Histogram翻負": ("翻負 ▼", "#c0392b"),
+           "MACD金叉確認": ("金叉 ▲", "#1f9d55")}
+    for lab, st_, hv in zip(labels, sts, h_t):
+        if st_ in tag:
+            t, c = tag[st_]
+            fig.add_annotation(x=lab, y=float(hv), text=t, showarrow=True, arrowhead=2, arrowcolor=c, ax=0,
+                               ay=(-38 if hv >= 0 else 38), font=dict(size=10, color=c), row=3, col=1)
+    # D+1~D+3 外推（斜線）
+    if fc:
+        d1, d2, d3 = predict_next3(hist)
+        fv = [float(d1), float(d2), float(d3)]
+        fcol = [_H_UP_STRONG if v >= 0 else _H_DN_STRONG for v in fv]
+        fig.add_trace(go.Bar(x=fc, y=fv, showlegend=False, text=[f"{v:+.3f}" for v in fv],
+                             textposition="outside", textfont=dict(size=9, color="#666"), cliponaxis=False,
+                             marker=dict(color=["rgba(255,255,255,0)"] * 3, pattern=dict(shape="/", fgcolor=fcol, size=6),
+                                         line=dict(color=fcol, width=1.2)),
+                             hovertemplate="%{x}<br>外推 Hist %{y:+.3f}<extra></extra>"), row=3, col=1)
+        fig.add_vrect(x0=k - 0.5, x1=k + 2.5, fillcolor="rgba(150,150,150,0.10)", line_width=0, layer="below",
+                      row=3, col=1)
+        fig.add_annotation(x=fc[1], y=1.0, yref="y3 domain", text="外推（參考）", showarrow=False,
+                           font=dict(size=10, color="#888"), yanchor="bottom", row=3, col=1)
+    fig.add_hline(y=0, line=dict(color="#555", width=1), row=3, col=1)
+
+    fig.update_layout(
+        paper_bgcolor="#fff8f0", plot_bgcolor="#fff8f0", height=600, bargap=0.28,
+        font=dict(family="IBM Plex Mono, Noto Sans TC", color="#2c2c2c", size=11),
+        margin=dict(l=10, r=10, t=26, b=10),
+        legend=dict(orientation="h", x=0.0, xanchor="left", y=0.485, yanchor="bottom", font=dict(size=11)),
+        xaxis3=dict(type="category", categoryorder="array", categoryarray=xall),
+        xaxis=dict(type="category", categoryorder="array", categoryarray=xall),
+        xaxis2=dict(type="category", categoryorder="array", categoryarray=xall))
+    fig.update_xaxes(gridcolor="#eee8dc", showticklabels=False, row=1, col=1)
+    fig.update_xaxes(gridcolor="#eee8dc", showticklabels=False, row=2, col=1)
+    fig.update_xaxes(gridcolor="#eee8dc", tickangle=0, row=3, col=1)
+    fig.update_yaxes(gridcolor="#e8e3da", title_text="收盤", title_font=dict(size=10), row=1, col=1)
+    fig.update_yaxes(gridcolor="#e8e3da", title_text="量", title_font=dict(size=10), row=2, col=1)
+    fig.update_yaxes(gridcolor="#e8e3da", title_text="MACD", title_font=dict(size=10),
+                     zeroline=False, row=3, col=1)
+    return fig
+
+
+# ══════════════════════════════════════════════════════════════
 # Telegram
 # ══════════════════════════════════════════════════════════════
 # ── v2.4 排序比較 + 深度分析 Prompt 產生器 ──────────────────────
@@ -3873,6 +4017,7 @@ with st.sidebar:
     show_vol  = st.checkbox("成交量副圖",          value=True, key="ov_vol")
     show_srp  = st.checkbox("支撐/阻力面板（含樞軸點）", value=True, key="ov_srp")
     show_fund = st.checkbox("基本面：近 20 季營收／營業利潤（MACD 圖下方）", value=True, key="ov_fund")
+    show_m10  = st.checkbox("近 10 根 MACD 圖解（表格上方）", value=True, key="ov_m10")
     show_inst = st.checkbox("機構持股：前 20 大機構與季度增減（基本面圖下方）", value=True, key="ov_inst")
 
     st.markdown("**🎯 斐波那契買點掃描**")
@@ -4257,6 +4402,16 @@ for symbol in symbols:
 
     # ── MACD 表格 ────────────────────────────────────────────
     st.markdown("#### 📋 近 10 根 K 線 MACD 分析")
+    if show_m10:       # v3.5：先看圖解，再看下方的明細表
+        try:
+            st.markdown(macd10_legend_html(), unsafe_allow_html=True)
+            st.plotly_chart(
+                build_macd10_chart(df_main, macd_s, sig_s, hist_s, df_t["_st"].tolist(), n=10,
+                                   forming=main_forming, intraday=tf_cfg["interval"] in INTRADAY_IVS),
+                use_container_width=True, key=f"macd10_{symbol}")
+            st.markdown("**怎麼看**：" + macd10_summary(hist_s, macd_s, sig_s, df_t["_st"].tolist()))
+        except Exception as _e:
+            st.caption(f"圖解繪製失敗：{type(_e).__name__}: {str(_e)[:80]}")
     st.markdown(render_table(df_t), unsafe_allow_html=True)
     if df_main.attrs.get("filled"):
         st.caption("🧩 " + "、".join(df_main.attrs["filled"]) + " 的日線 Yahoo 未提供，以 1 小時線合成（收盤與成交量可能與官方略有出入）。")
